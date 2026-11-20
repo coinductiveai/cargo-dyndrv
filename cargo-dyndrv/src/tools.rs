@@ -61,6 +61,9 @@ impl Tool {
 
 pub struct Tools {
     pub rustc: Tool,
+    /// From the same toolchain as rustc: it reads rustc's metadata.
+    pub clippy_driver: Option<Tool>,
+    pub rustdoc: Option<Tool>,
     pub cargo: Tool,
     pub target_cc: Tool,
     pub host_cc: Tool,
@@ -69,6 +72,8 @@ pub struct Tools {
     pub env_wrap: Tool,
     pub build_wrap: Tool,
     pub target_env: Tool,
+    pub test_run: Tool,
+    pub collect: Tool,
     pub ln: Tool,
 }
 
@@ -81,8 +86,23 @@ impl Tools {
         // This is really CC_FOR_BUILD, but this is what Rust calls it
         let host_cxx = Tool::find(store_dir, "host-cxx", None).unwrap_or_else(|_| cc.clone());
 
+        let rustc = Tool::find(store_dir, "rustc", None)?;
+        // Next to rustc, so that a clippy-driver elsewhere on PATH, built by
+        // another rustc, is never picked.
+        let sibling = |name: &str| {
+            let path = rustc.real_path.with_file_name(name);
+            path.is_file().then(|| Tool {
+                store_path: rustc.store_path.clone(),
+                real_path: path,
+            })
+        };
+        let clippy_driver = sibling("clippy-driver");
+        let rustdoc = sibling("rustdoc");
+
         Ok(Self {
-            rustc: Tool::find(store_dir, "rustc", None)?,
+            rustc,
+            clippy_driver,
+            rustdoc,
             cargo: Tool::find(store_dir, "cargo", None)?,
             target_cc: cc,
             host_cc,
@@ -91,6 +111,8 @@ impl Tools {
             env_wrap: Tool::find(store_dir, "env-wrap", option_env!("ENV_WRAP"))?,
             build_wrap: Tool::find(store_dir, "build-wrap", option_env!("BUILD_WRAP"))?,
             target_env: Tool::find(store_dir, "target-env", option_env!("TARGET_ENV"))?,
+            test_run: Tool::find(store_dir, "test-run", option_env!("TEST_RUN"))?,
+            collect: Tool::find(store_dir, "collect", option_env!("COLLECT"))?,
             ln: Tool::find(store_dir, "ln", option_env!("LN"))?,
         })
     }

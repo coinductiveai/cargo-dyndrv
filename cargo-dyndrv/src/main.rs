@@ -1,8 +1,8 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Display,
     hash::{Hash, Hasher},
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
 };
@@ -20,11 +20,19 @@ use harmonia_store_remote::HandshakeDaemonStore as _;
 use harmonia_utils_hash::Algorithm::SHA256;
 
 use crate::{
+    lto::Lto,
+    manifest::Manifest,
+    rustflags::RustFlags,
     store::{OUTPUT_FLAGS, OUTPUT_OUT, PLATFORM},
+    tools::Tools,
     unit_graph::{CompileMode, Unit, UnitGraph},
     util::{CloneBytes as _, IntoBytes as _},
 };
 
+mod lto;
+mod manifest;
+mod package_files;
+mod rustflags;
 mod store;
 mod tools;
 mod unit_graph;
@@ -35,16 +43,124 @@ const SCRIPT_TRANSITIVE_ARGS: &str = "args-transitive";
 const SCRIPT_IMMEDIATE_ENV: &str = "env";
 const SCRIPT_METADATA_ENV: &str = "metadata";
 
+/// `CARGO_TARGET_TMPDIR` for integration tests. Cargo bakes it in at compile
+/// time; `test-run` creates it before running a test.
+const TARGET_TMPDIR: &str = "/build/cargo-target-tmpdir";
+
+/// What to turn the cargo invocation into.
+enum Action {
+    /// `cargo build`: one output per root unit.
+    Build,
+    /// Every test executable of `cargo test --no-run`, built and run with
+    /// these arguments.
+    Test { test_args: Vec<String> },
+    /// clippy over every local unit of `cargo build --all-targets`, unless
+    /// the arguments select targets: what `cargo clippy --all-targets` lints.
+    /// The arguments go to clippy-driver, such as `-D warnings`.
+    Clippy { clippy_args: Vec<String> },
+}
+
+impl Action {
+    /// Splits `cargo-dyndrv <command> [cargo args] [-- args]` into the
+    /// action and the arguments for cargo's unit graph.
+    fn parse(args: &[String]) -> eyre::Result<(Self, Vec<String>)> {
+        let (cargo_args, extra) = match args.iter().position(|arg| arg == "--") {
+            Some(split) => (&args[..split], args[split + 1..].to_vec()),
+            None => (args, Vec::new()),
+        };
+        let Some((command, rest)) = cargo_args.split_first() else {
+            eyre::bail!("usage: cargo-dyndrv <build|test|clippy> [cargo args] [-- args]");
+        };
+        let test_graph = |rest: &[String]| {
+            let mut args = vec!["test".to_owned(), "--no-run".to_owned()];
+            args.extend(rest.iter().filter(|arg| *arg != "--no-run").cloned());
+            args
+        };
+        // Lints are checked on the build graph, the twin of `cargo clippy`'s
+        // check graph: cargo's check graph does not say which units are test
+        // builds (see `CompileMode::Check`), and its dependencies would be
+        // metadata-only builds that nothing else shares.
+        let lint_graph = |rest: &[String]| {
+            const TARGET_SELECTION: &[&str] = &[
+                "--lib",
+                "--bin",
+                "--bins",
+                "--example",
+                "--examples",
+                "--test",
+                "--tests",
+                "--bench",
+                "--benches",
+                "--all-targets",
+            ];
+            let mut args = vec!["build".to_owned()];
+            let selects = rest.iter().any(|arg| {
+                let flag = arg.split('=').next().unwrap_or(arg);
+                TARGET_SELECTION.contains(&flag)
+            });
+            if !selects {
+                args.push("--all-targets".to_owned());
+            }
+            args.extend(rest.iter().cloned());
+            args
+        };
+        match command.as_str() {
+            "build" if extra.is_empty() => Ok((Action::Build, cargo_args.to_vec())),
+            "build" => eyre::bail!("cargo-dyndrv build takes no arguments after --"),
+            "test" => Ok((Action::Test { test_args: extra }, test_graph(rest))),
+            "clippy" => Ok((Action::Clippy { clippy_args: extra }, lint_graph(rest))),
+            other => eyre::bail!("unsupported command `{other}`: expected build, test or clippy"),
+        }
+    }
+}
+
+/// The value of `--flag value` or `--flag=value` in cargo's arguments.
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().map(String::as_str);
+        }
+        if let Some(value) = arg
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn host_triple(rustc: &Path) -> eyre::Result<String> {
+    let output = std::process::Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .wrap_err("running rustc -vV")?;
+    if !output.status.success() {
+        eyre::bail!("rustc -vV failed");
+    }
+    String::from_utf8(output.stdout)?
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::to_owned)
+        .ok_or_eyre("rustc -vV did not report a host")
+}
+
 #[derive(Debug, Clone, Default)]
 struct UnitCacheMeta {
+    /// `lib<crate>` for a library, the name its rlib and rmeta files share.
     pub base_name: Option<String>,
+    /// The unit runs a build script: its outputs are `OUT_DIR` and flags.
     pub custom_output: bool,
     pub has_links: bool,
 }
+
 #[derive(Debug, Clone)]
 struct UnitCache {
     pub drv_path: StorePath,
     pub meta: UnitCacheMeta,
+    /// The package source the unit was built from.
+    pub src_path: StorePath,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -71,7 +187,6 @@ fn order_units(
     let unit = &all_units[idx];
     for dep in &unit.dependencies {
         order_units(all_transitive_deps, ordered_units, all_units, dep.index);
-        // Must not attempt to link dependencies of a build.rs
         transitive_deps.append(&mut all_transitive_deps[&dep.index].clone());
         transitive_deps.insert(dep.index);
     }
@@ -90,15 +205,22 @@ fn add_codegen<T: Display>(args: &mut VecDeque<bytes::Bytes>, option: &str, valu
     args.push_back(format!("{}={}", option, value).into());
 }
 
-fn add_feature(args: &mut VecDeque<bytes::Bytes>, feature: &str) {
-    args.push_back("--cfg".into());
-    args.push_back(format!("feature=\"{}\"", feature).into());
+fn add_args<I, S>(args: &mut VecDeque<bytes::Bytes>, items: I)
+where
+    I: IntoIterator<Item = S>,
+    S: Into<bytes::Bytes>,
+{
+    args.extend(items.into_iter().map(Into::into));
 }
 
+/// The package variables cargo sets for rustc and build scripts alike, as its
+/// `Compilation::fill_env` does. `CARGO_MANIFEST_DIR` is the caller's, since
+/// it names the package's store path.
 fn add_metadata_env(
     env: &mut BTreeMap<bytes::Bytes, bytes::Bytes>,
     meta: &cargo_metadata::Package,
 ) {
+    env.insert("CARGO_PKG_NAME".into(), meta.name.to_string().into());
     env.insert("CARGO_PKG_VERSION".into(), meta.version.to_string().into());
     env.insert(
         "CARGO_PKG_VERSION_MAJOR".into(),
@@ -117,18 +239,57 @@ fn add_metadata_env(
         meta.version.pre.as_str().to_owned().into(),
     );
 
-    // TODO: more of these
+    // The manifest metadata cargo exports, empty when unset
+    // (`workspace/manifest.rs`, `metadata_envs!`).
+    let text = |value: Option<&str>| bytes::Bytes::from(value.unwrap_or_default().to_owned());
+    env.insert(
+        "CARGO_PKG_DESCRIPTION".into(),
+        text(meta.description.as_deref()),
+    );
+    env.insert("CARGO_PKG_HOMEPAGE".into(), text(meta.homepage.as_deref()));
+    env.insert(
+        "CARGO_PKG_REPOSITORY".into(),
+        text(meta.repository.as_deref()),
+    );
+    env.insert("CARGO_PKG_LICENSE".into(), text(meta.license.as_deref()));
+    env.insert(
+        "CARGO_PKG_LICENSE_FILE".into(),
+        text(meta.license_file.as_ref().map(|path| path.as_str())),
+    );
+    env.insert("CARGO_PKG_AUTHORS".into(), meta.authors.join(":").into());
+    env.insert(
+        "CARGO_PKG_RUST_VERSION".into(),
+        meta.rust_version
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+            .into(),
+    );
+    env.insert(
+        "CARGO_PKG_README".into(),
+        text(meta.readme.as_ref().map(|path| path.as_str())),
+    );
+}
+
+/// Whether cargo treats the package as the user's own: a path package, whose
+/// lints are not capped. Mirrors cargo's `Unit::is_local`.
+fn is_local(meta: &cargo_metadata::Package) -> bool {
+    meta.source.is_none()
+}
+
+/// Cargo's `envify`: `CARGO_FEATURE_*` and `CARGO_CFG_*` names.
+fn envify(name: &str) -> String {
+    name.to_uppercase().replace('-', "_")
 }
 
 fn extern_declaration(
-    crate_type: &str,
+    needs_rlib: bool,
     extern_crate_name: &str,
     out_path: &Path,
     dep_base_name: &str,
     dep: &Unit,
 ) -> eyre::Result<String> {
     let dep_crate_type = &dep.target.crate_types[0];
-    let needs_rlib = crate_type == "bin" || crate_type == "proc-macro";
     let extension = if dep_crate_type == "lib" || dep_crate_type == "rlib" {
         if needs_rlib { ".rlib" } else { ".rmeta" }
     } else if dep_crate_type == "dylib" || dep_crate_type == "proc-macro" {
@@ -143,6 +304,251 @@ fn extern_declaration(
         dep_base_name,
         extension,
     ))
+}
+
+/// The profile flags of cargo's `build_base_args` (`src/compiler/mod.rs`)
+/// for a unit compiled by rustc.
+fn profile_args(
+    args: &mut VecDeque<bytes::Bytes>,
+    unit: &Unit,
+    lto: Lto<'_>,
+    harness: bool,
+) -> eyre::Result<()> {
+    let profile = &unit.profile;
+    if unit.target.for_host() && !unit.target.is_custom_build() {
+        add_codegen(args, "prefer-dynamic", &"yes");
+    }
+    if profile.opt_level != "0" {
+        add_codegen(args, "opt-level", &profile.opt_level);
+    }
+    if profile.panic != "unwind" {
+        add_codegen(args, "panic", &profile.panic);
+    }
+    if profile.panic == "immediate-abort" {
+        add_args(args, ["-Z", "unstable-options"]);
+    }
+    add_args(args, lto.rustc_args());
+    if let Some(backend) = &profile.codegen_backend {
+        add_args(
+            args,
+            ["-Z".to_owned(), format!("codegen-backend={backend}")],
+        );
+    }
+    if let Some(units) = profile.codegen_units {
+        add_codegen(args, "codegen-units", &units);
+    }
+    if profile.debuginfo.is_on() {
+        add_codegen(args, "debuginfo", &profile.debuginfo);
+        if let Some(split) = &profile.split_debuginfo {
+            add_codegen(args, "split-debuginfo", split);
+        }
+    }
+    if !profile.trim_paths.is_none() {
+        eyre::bail!(
+            "{}: trim-paths is not supported; store paths are already fixed",
+            unit.pkg_id
+        );
+    }
+    add_args(args, profile.rustflags.iter().cloned());
+
+    // `-C overflow-checks` follows `-C debug-assertions`, and both follow the
+    // opt-level, so only what differs is passed, as cargo does.
+    if profile.opt_level != "0" {
+        if profile.debug_assertions {
+            add_codegen(args, "debug-assertions", &"on");
+            if !profile.overflow_checks {
+                add_codegen(args, "overflow-checks", &"off");
+            }
+        } else if profile.overflow_checks {
+            add_codegen(args, "overflow-checks", &"on");
+        }
+    } else if !profile.debug_assertions {
+        add_codegen(args, "debug-assertions", &"off");
+        if profile.overflow_checks {
+            add_codegen(args, "overflow-checks", &"on");
+        }
+    } else if !profile.overflow_checks {
+        add_codegen(args, "overflow-checks", &"off");
+    }
+
+    if unit.mode == CompileMode::Test {
+        if harness {
+            args.push_back("--test".into());
+            if profile.panic == "abort" || profile.panic == "immediate-abort" {
+                add_args(args, ["-Z", "panic-abort-tests"]);
+            }
+        } else {
+            add_args(args, ["--cfg", "test"]);
+        }
+    }
+
+    for feature in &unit.features {
+        add_args(args, ["--cfg".to_owned(), format!("feature=\"{feature}\"")]);
+    }
+
+    if profile.rpath {
+        add_codegen(args, "rpath", &"yes");
+    }
+    if let Some(strip) = profile.strip.named() {
+        add_codegen(args, "strip", &strip);
+    }
+    Ok(())
+}
+
+/// Cargo's `check_cfg_args`: the cfgs every package may test, and its
+/// declared features.
+fn check_cfg_args(args: &mut VecDeque<bytes::Bytes>, meta: &cargo_metadata::Package) {
+    let features = meta
+        .features
+        .keys()
+        .map(|feature| format!("\"{feature}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    add_args(
+        args,
+        [
+            "--check-cfg".to_owned(),
+            "cfg(docsrs,test)".to_owned(),
+            "--check-cfg".to_owned(),
+            format!("cfg(feature, values({features}))"),
+        ],
+    );
+}
+
+/// The clippy configuration that applies to a local package: the nearest
+/// `clippy.toml` or `.clippy.toml` at or above it, as clippy finds it.
+fn clippy_config(package_root: &Path) -> Option<PathBuf> {
+    package_root.ancestors().find_map(|dir| {
+        ["clippy.toml", ".clippy.toml"]
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
+/// Turns a rustc derivation into one that runs clippy over the same crate:
+/// clippy-driver takes rustc's arguments, emits only metadata, and adds the
+/// clippy arguments.
+fn into_clippy_drv(
+    mut drv: Derivation,
+    tools: &Tools,
+    clippy_args: &[String],
+    conf_dir: Option<&StorePath>,
+    store_dir: &StoreDir,
+) -> eyre::Result<Derivation> {
+    let clippy_driver = tools
+        .clippy_driver
+        .as_ref()
+        .ok_or_eyre("clippy needs clippy-driver next to rustc")?;
+    let rustc = tools.rustc.real_path.clone_bytes();
+    let swap = |arg: &mut bytes::Bytes| {
+        if *arg == rustc {
+            *arg = clippy_driver.real_path.clone_bytes();
+        }
+    };
+    swap(&mut drv.builder);
+    drv.args.iter_mut().for_each(swap);
+
+    let mut args = Vec::with_capacity(drv.args.len() + clippy_args.len());
+    for arg in std::mem::take(&mut drv.args) {
+        if arg.starts_with(b"--emit=") {
+            args.push("--emit=metadata".into());
+        } else {
+            args.push(arg);
+        }
+    }
+    args.extend(clippy_args.iter().cloned().map(bytes::Bytes::from));
+    drv.args = args;
+
+    if let Some(conf_dir) = conf_dir {
+        drv.inputs
+            .insert(SingleDerivedPath::Opaque(conf_dir.clone()));
+        drv.env.insert(
+            "CLIPPY_CONF_DIR".into(),
+            conf_dir.to_absolute_path(store_dir).into_bytes(),
+        );
+    }
+    drv.name = StorePathName::from_str(&format!("{}-clippy", drv.name))
+        .wrap_err("invalid derivation name")?;
+    Ok(drv)
+}
+
+/// A derivation that depends on `outputs` and lists them: the one output of a
+/// test or clippy run.
+fn collect_drv(tools: &Tools, name: &str, outputs: &[StorePath]) -> eyre::Result<Derivation> {
+    let mut inputs = BTreeSet::from([SingleDerivedPath::Opaque(tools.collect.store_path.clone())]);
+    let mut args = vec![
+        Placeholder::standard_output(&OUTPUT_OUT)
+            .render()
+            .into_bytes(),
+    ];
+    for drv_path in outputs {
+        inputs.insert(SingleDerivedPath::Built {
+            drv_path: Arc::new(SingleDerivedPath::Opaque(drv_path.clone())),
+            output: OUTPUT_OUT.clone(),
+        });
+        args.push(
+            Placeholder::ca_output(drv_path, &OUTPUT_OUT)
+                .render()
+                .into_bytes(),
+        );
+    }
+    Ok(Derivation {
+        name: StorePathName::from_str(name).wrap_err("invalid derivation name")?,
+        outputs: BTreeMap::from([(
+            OUTPUT_OUT.clone(),
+            DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::Text),
+        )]),
+        inputs,
+        platform: PLATFORM.clone(),
+        builder: tools.collect.real_path.clone_bytes(),
+        args,
+        env: BTreeMap::new(),
+        structured_attrs: None,
+    })
+}
+
+/// A derivation that runs a compiled test, as `cargo test` runs it, from its
+/// package source.
+fn test_run_drv(
+    tools: &Tools,
+    store_dir: &StoreDir,
+    unit: &Unit,
+    compiled: &UnitCache,
+    env: BTreeMap<bytes::Bytes, bytes::Bytes>,
+    test_args: &[String],
+) -> eyre::Result<Derivation> {
+    let mut exe = Placeholder::ca_output(&compiled.drv_path, &OUTPUT_OUT).render();
+    exe.push(&unit.target.name);
+    let mut args = vec![
+        compiled.src_path.to_absolute_path(store_dir).into_bytes(),
+        exe.into_bytes(),
+        Placeholder::standard_output(&OUTPUT_OUT)
+            .render()
+            .into_bytes(),
+    ];
+    args.extend(test_args.iter().cloned().map(bytes::Bytes::from));
+    Ok(Derivation {
+        name: StorePathName::from_str(&format!("{}-test-run", unit.target.name))
+            .wrap_err("invalid derivation name")?,
+        outputs: BTreeMap::from([(
+            OUTPUT_OUT.clone(),
+            DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+        )]),
+        inputs: BTreeSet::from([
+            SingleDerivedPath::Opaque(tools.test_run.store_path.clone()),
+            SingleDerivedPath::Opaque(compiled.src_path.clone()),
+            SingleDerivedPath::Built {
+                drv_path: Arc::new(SingleDerivedPath::Opaque(compiled.drv_path.clone())),
+                output: OUTPUT_OUT.clone(),
+            },
+        ]),
+        platform: PLATFORM.clone(),
+        builder: tools.test_run.real_path.clone_bytes(),
+        args,
+        env,
+        structured_attrs: None,
+    })
 }
 
 #[tokio::main]
@@ -160,8 +566,6 @@ async fn main() -> eyre::Result<()> {
 
     let tools = tools::Tools::find(&store_dir)?;
 
-    // TODO: accept this via some argument
-
     let all_extern_config: BTreeMap<String, ExternConfig> = {
         let extern_path = std::env::var("EXTERN_PATH").unwrap_or("extern.json".to_string());
 
@@ -172,43 +576,47 @@ async fn main() -> eyre::Result<()> {
         }
     };
 
-    // Shelling out to `cargo` since the cargo crate does not provide what we need
     let sys_args: Vec<_> = std::env::args().collect();
+    let (action, cargo_args) = Action::parse(&sys_args[1..])?;
 
-    let unit_graph = UnitGraph::discover(&tools.cargo.real_path, &sys_args[1..])?;
+    // Shelling out to `cargo` since the cargo crate does not provide what we need
+    let unit_graph = UnitGraph::discover(&tools.cargo.real_path, &cargo_args)?;
+
+    let cross_target = flag_value(&cargo_args, "--target").map(str::to_owned);
+    let target_triple = match &cross_target {
+        Some(target) => target.clone(),
+        None => host_triple(&tools.rustc.real_path)?,
+    };
+    let rustflags = RustFlags::discover(
+        &tools.cargo.real_path,
+        &target_triple,
+        cross_target.is_some(),
+    )?;
 
     // The unit graph doesn't give us everything we want,
     // but the remainder can come from the packages in `cargo metadata`
     // The package ids match the unit graph, so we can index on them
-    let package_metadata: HashMap<_, _> = {
+    let metadata = {
         let mut command = MetadataCommand::new();
         command.cargo_path(tools.cargo.real_path.clone());
-        let mut idx = 1;
-        loop {
-            if idx >= sys_args.len() - 1 {
-                break;
-            }
-            // TODO: flags
-            if &sys_args[idx] == "-m" || &sys_args[idx] == "--manifest-path" {
-                command.manifest_path(sys_args[idx + 1].clone());
-                idx += 1;
-            }
-            idx += 1;
+        if let Some(path) = flag_value(&cargo_args, "--manifest-path") {
+            command.manifest_path(path);
         }
-        let metadata = command.exec()?;
-        metadata
-            .packages
-            .into_iter()
-            .map(|package| (package.id.repr.clone(), package))
-            .collect()
+        command.exec()?
     };
+    let workspace_members: HashSet<String> = metadata
+        .workspace_members
+        .iter()
+        .map(|id| id.repr.clone())
+        .collect();
+    let package_metadata: HashMap<_, _> = metadata
+        .packages
+        .into_iter()
+        .map(|package| (package.id.repr.clone(), package))
+        .collect();
 
-    if unit_graph.version != 1 {
-        eyre::bail!("Unsupported unit graph version {}", unit_graph.version);
-    }
+    let lto = lto::generate(&unit_graph);
 
-    // TODO: parse Cargo.toml and make registry to cache packages in store.
-    // Would be useful to map package IDs to store paths persistently
     // TODO: improve sorting
     let (ordered_units, transitive_deps) = {
         let mut transitive_deps = HashMap::with_capacity(unit_graph.units.len());
@@ -221,14 +629,22 @@ async fn main() -> eyre::Result<()> {
 
     let base_env = tools.base_environment();
 
-    // TODO: find some way of caching this on disk for interactive builds
+    let mut manifests: HashMap<PathBuf, Manifest> = HashMap::new();
     let mut drv_cache: Vec<Option<UnitCache>> = vec![None; unit_graph.units.len()];
+    // Compile derivations not yet added to the store, for clippy to derive
+    // its own from.
+    let mut compile_drvs: HashMap<usize, (Derivation, String)> = HashMap::new();
+    // The environment each unit was built with, for running its tests.
+    let mut unit_envs: HashMap<usize, BTreeMap<bytes::Bytes, bytes::Bytes>> = HashMap::new();
 
     for unit_idx in ordered_units {
-        // TODO: wrap rustc so we can get additional args from
-        // build.rs outputs
         let unit = &unit_graph.units[unit_idx];
         let unit_meta = &package_metadata[&unit.pkg_id];
+        let manifest_path = unit_meta.manifest_path.as_std_path().to_path_buf();
+        if !manifests.contains_key(&manifest_path) {
+            manifests.insert(manifest_path.clone(), Manifest::read(&manifest_path)?);
+        }
+        let manifest = &manifests[&manifest_path];
         let crate_root = unit_meta
             .manifest_path
             .parent()
@@ -236,28 +652,29 @@ async fn main() -> eyre::Result<()> {
 
         let drv_name = crate_root.file_name().ok_or_eyre("empty path")?;
 
-        let src_path = store::add_to_store_nar(
-            &mut store,
-            crate_root.to_path_buf().into(),
-            &format!("{}-src", drv_name),
-        )
-        .await?;
+        let src_path =
+            store::add_package_source(&mut store, unit_meta, &format!("{}-src", drv_name)).await?;
 
         let mut path: bytes::BytesMut = tools.rustc.path_entry().into();
 
         let mut env = base_env.clone();
-        // TODO: more cargo env vars not from cargo metadata
         add_metadata_env(&mut env, unit_meta);
 
+        let manifest_dir = src_path.to_absolute_path(&store_dir);
         env.insert(
-            "CARGO_MANIFEST_DIR".into(),
-            src_path.to_absolute_path(&store_dir).into_bytes(),
+            "CARGO_MANIFEST_PATH".into(),
+            manifest_dir.join("Cargo.toml").into_bytes(),
         );
+        env.insert("CARGO_MANIFEST_DIR".into(), manifest_dir.into_bytes());
+        env.insert("CARGO".into(), tools.cargo.real_path.clone_bytes());
 
         let mut inputs = BTreeSet::from([
             SingleDerivedPath::Opaque(tools.rustc.store_path.clone()),
+            SingleDerivedPath::Opaque(tools.cargo.store_path.clone()),
             SingleDerivedPath::Opaque(src_path.clone()),
         ]);
+
+        let unit_rustflags = rustflags.for_unit(unit.platform.as_deref());
 
         let (drv, meta) = if unit.mode == CompileMode::RunCustomBuild {
             // running build scripts always get HOST_CC/HOST_CXX, but if the target is local
@@ -289,8 +706,6 @@ async fn main() -> eyre::Result<()> {
                 env.insert("CXX".into(), tools.host_cxx.real_path.clone_bytes());
             }
 
-            // TODO cfg flags set by dependencies, perhaps it could go through the same
-            // path as metadata
             inputs.insert(SingleDerivedPath::Opaque(
                 tools.build_wrap.store_path.clone(),
             ));
@@ -318,7 +733,9 @@ async fn main() -> eyre::Result<()> {
             // one has the actual built executable, the others are build script
             // executions of dependencies that set metadata
             for dep in &unit.dependencies {
-                let dep_cache = drv_cache[dep.index].as_ref().expect("units out of order");
+                let dep_cache = drv_cache[dep.index]
+                    .as_ref()
+                    .ok_or_eyre("units out of order")?;
                 let dep_unit = &unit_graph.units[dep.index];
                 if dep_unit.mode == CompileMode::Build {
                     executable_dep = Some(dep);
@@ -338,7 +755,7 @@ async fn main() -> eyre::Result<()> {
 
             let executable_cache = drv_cache[executable_dep.index]
                 .as_ref()
-                .expect("units out of order");
+                .ok_or_eyre("units out of order")?;
             inputs.insert(SingleDerivedPath::Built {
                 drv_path: Arc::new(SingleDerivedPath::Opaque(executable_cache.drv_path.clone())),
                 output: OUTPUT_OUT.clone(),
@@ -382,12 +799,43 @@ async fn main() -> eyre::Result<()> {
                 }
             }
 
+            // What cargo's `build_work` (`src/compiler/custom_build.rs`)
+            // sets for a build script, beyond what target-env reports.
             for feature in &unit.features {
-                let feature_name = feature.to_uppercase().replace("-", "_");
-                env.insert(format!("CARGO_FEATURE_{}", feature_name).into(), "".into());
+                env.insert(
+                    format!("CARGO_FEATURE_{}", envify(feature)).into(),
+                    "1".into(),
+                );
             }
-
+            env.insert("CARGO_CFG_FEATURE".into(), unit.features.join(",").into());
+            if unit.profile.debug_assertions {
+                env.insert("CARGO_CFG_DEBUG_ASSERTIONS".into(), "".into());
+            }
             env.insert("OPT_LEVEL".into(), unit.profile.opt_level.clone().into());
+            env.insert(
+                "DEBUG".into(),
+                unit.profile.debuginfo.is_on().to_string().into(),
+            );
+            // Cargo names the profile's root, which the unit graph does not
+            // give. Profiles that inherit from release are named here by
+            // their own name and read as debug.
+            let profile_root = match unit.profile.name.as_str() {
+                "release" | "bench" => "release",
+                _ => "debug",
+            };
+            env.insert("PROFILE".into(), profile_root.into());
+            if let Some(rustdoc) = &tools.rustdoc {
+                env.insert("RUSTDOC".into(), rustdoc.real_path.clone_bytes());
+            }
+            env.insert(
+                "CARGO_ENCODED_RUSTFLAGS".into(),
+                unit_rustflags.join("\x1f").into(),
+            );
+            if let Some(links) = &unit_meta.links {
+                env.insert("CARGO_MANIFEST_LINKS".into(), links.clone().into());
+            }
+            env.insert("CARGO_TRIM_PATHS_SCOPE".into(), "none".into());
+            env.insert("CARGO_TRIM_PATHS_REMAP".into(), "".into());
             env.insert("PATH".into(), path.into());
             (
                 Derivation {
@@ -411,8 +859,6 @@ async fn main() -> eyre::Result<()> {
                     platform: PLATFORM.clone(),
                     builder: tools.env_wrap.real_path.clone_bytes(),
                     args,
-                    // TODO: cargo build script environment variables
-                    // (https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts)
                     env,
                     structured_attrs: None,
                 },
@@ -423,65 +869,117 @@ async fn main() -> eyre::Result<()> {
                 },
             )
         } else {
-            if unit.target.crate_types.len() != 1 {
+            let crate_types = unit.crate_types();
+            let [crate_type] = crate_types.as_slice() else {
                 eyre::bail!(
                     "unit {} has unexpected crate types, {:?}",
                     unit.pkg_id,
                     unit.target.crate_types
                 );
-            }
-            let crate_type = &unit.target.crate_types[0];
+            };
+            let crate_type = *crate_type;
+            let local = is_local(unit_meta);
 
             // nix derivation args start at argv[1], but we put rustc in here anyway.
             // It's easier to add the wrapper if needed
             let mut args = VecDeque::from([tools.rustc.real_path.clone_bytes()]);
+            // rustc handles finding other source files for us
+            let crate_relative = unit
+                .target
+                .src_path
+                .strip_prefix(crate_root)
+                .wrap_err("internal: crate main is not in crate root???")?
+                .to_path_buf();
             {
-                // rustc handles finding other source files for us
-                let crate_relative = unit
-                    .target
-                    .src_path
-                    .strip_prefix(crate_root)
-                    .wrap_err("internal: crate main is not in crate root???")?;
                 let mut path = src_path.to_absolute_path(&store_dir);
-                path.push(crate_relative);
+                path.push(&crate_relative);
                 args.push_back(path.into_bytes())
             }
 
-            add_long(
-                &mut args,
-                "out-dir",
-                &Placeholder::standard_output(&OUTPUT_OUT).render().display(),
-            );
-
-            add_long(&mut args, "crate-name", &unit.target.name.replace("-", "_"));
+            let crate_name = unit.target.crate_name();
+            add_long(&mut args, "crate-name", &crate_name);
             add_long(&mut args, "edition", &unit.target.edition);
-            add_long(&mut args, "crate-type", crate_type);
-
-            if unit.mode == CompileMode::Check {
-                add_long(&mut args, "emit", &"metadata");
-            } else if unit.mode == CompileMode::Build {
-                if crate_type == "lib" || crate_type == "rlib" {
-                    add_long(&mut args, "emit", &"metadata,link");
-                } else {
-                    add_long(&mut args, "emit", &"link");
-                }
+            // A test's crate type is decided by --test.
+            if unit.mode != CompileMode::Test {
+                add_long(&mut args, "crate-type", &crate_type);
             }
 
-            add_codegen(&mut args, "debuginfo", &unit.profile.debuginfo);
+            // What cargo's `fill_rustc_tool_env` and `prepare_rustc` add.
+            env.insert("CARGO_CRATE_NAME".into(), crate_name.clone().into());
+            if unit.target.kind.iter().any(|kind| kind == "bin") {
+                env.insert("CARGO_BIN_NAME".into(), unit.target.name.clone().into());
+            }
+            if workspace_members.contains(&unit.pkg_id) {
+                env.insert("CARGO_PRIMARY_PACKAGE".into(), "1".into());
+            }
+            if unit
+                .target
+                .kind
+                .iter()
+                .any(|kind| kind == "test" || kind == "bench")
+            {
+                env.insert("CARGO_TARGET_TMPDIR".into(), TARGET_TMPDIR.into());
+            }
 
-            add_codegen(&mut args, "opt-level", &unit.profile.opt_level);
+            // An executable is named after its target, as cargo installs it.
+            // A build script keeps rustc's name, which its runner looks up.
+            // `--emit=link=<path>` names the file and, unlike `-o`, leaves
+            // `--out-dir` in force, which is what creates the output directory.
+            let named_executable = unit.is_executable() && !unit.target.is_custom_build();
+            let out_dir = Placeholder::standard_output(&OUTPUT_OUT).render();
+            add_long(&mut args, "out-dir", &out_dir.display());
+            if unit.mode == CompileMode::Check {
+                add_long(&mut args, "emit", &"metadata");
+            } else if crate_type == "lib" || crate_type == "rlib" {
+                add_long(&mut args, "emit", &"metadata,link");
+            } else if named_executable {
+                let executable = out_dir.join(&unit.target.name);
+                add_long(
+                    &mut args,
+                    "emit",
+                    &format_args!("link={}", executable.display()),
+                );
+            } else {
+                add_long(&mut args, "emit", &"link");
+            }
 
-            // TODO: embed-bitcode, lto
-            // TODO: check-cfg
-            // TODO: improve hash calculation
+            profile_args(
+                &mut args,
+                unit,
+                lto[unit_idx],
+                manifest.harness(&unit.target),
+            )?;
+            check_cfg_args(&mut args, unit_meta);
+
+            // Dependencies are not ours to lint, and a `#![deny(warnings)]` in
+            // one must not fail the build when rustc grows a lint.
+            if local {
+                add_args(&mut args, manifest.lint_rustflags()?);
+            } else {
+                add_long(&mut args, "cap-lints", &"allow");
+            }
+
+            // The metadata keeps symbols of different builds of a crate apart.
+            // It hashes what the unit is, not where cargo found it, so that a
+            // new vendor directory does not rebuild every crate.
             let dep_hash = {
                 let mut hasher = std::hash::DefaultHasher::new();
                 for direct_dep in &unit.dependencies {
-                    let dep = drv_cache[direct_dep.index].as_ref().unwrap();
+                    let dep = drv_cache[direct_dep.index]
+                        .as_ref()
+                        .ok_or_eyre("units out of order")?;
                     Hash::hash(&dep.drv_path, &mut hasher);
                 }
-                unit.hash(&mut hasher);
-
+                Hash::hash(&src_path, &mut hasher);
+                crate_relative.hash(&mut hasher);
+                unit.target.kind.hash(&mut hasher);
+                unit.target.crate_types.hash(&mut hasher);
+                unit.target.name.hash(&mut hasher);
+                unit.target.edition.hash(&mut hasher);
+                unit.profile.hash(&mut hasher);
+                unit.platform.hash(&mut hasher);
+                unit.mode.hash(&mut hasher);
+                unit.features.hash(&mut hasher);
                 hasher.finish()
             };
             // Notice that there is metadata but no extra-filename.
@@ -490,20 +988,20 @@ async fn main() -> eyre::Result<()> {
             // Symbol names, on the other hand, are linked into the same binary,
             // so metadata is required to prevent linking conflicts.
             add_codegen(&mut args, "metadata", &format_args!("{:016x}", dep_hash));
-            let base_name = if crate_type == "lib" || crate_type == "proc-macro" {
+            let base_name = if unit.mode != CompileMode::Test
+                && (crate_type == "lib" || crate_type == "rlib" || crate_type == "proc-macro")
+            {
                 // cargo uses rustc outputs to learn rmeta locations.
                 // we don't have that luxury, but the default path is documented.
-                Some(format!("lib{}", unit.target.name))
+                Some(format!("lib{}", crate_name))
             } else {
                 None
             };
 
-            for feature in &unit.features {
-                add_feature(&mut args, feature);
-            }
-
             for transitive_dep in &transitive_deps[&unit_idx] {
-                let dep = drv_cache[*transitive_dep].as_ref().unwrap();
+                let dep = drv_cache[*transitive_dep]
+                    .as_ref()
+                    .ok_or_eyre("units out of order")?;
                 // Needed for either library deps or OUT_PATH
                 inputs.insert(SingleDerivedPath::Built {
                     drv_path: Arc::new(SingleDerivedPath::Opaque(dep.drv_path.clone())),
@@ -528,9 +1026,16 @@ async fn main() -> eyre::Result<()> {
                 }
             }
 
+            // Linking needs the dependencies' rlibs; anything else reads only
+            // their metadata.
+            let needs_rlib = unit.is_executable()
+                || matches!(crate_type, "proc-macro" | "dylib" | "cdylib" | "staticlib");
             for direct_dep in &unit.dependencies {
                 // no need to add inputs here, they're already handled from transitive deps
-                let dep = drv_cache[direct_dep.index].as_ref().unwrap();
+                let dep = drv_cache[direct_dep.index]
+                    .as_ref()
+                    .ok_or_eyre("units out of order")?;
+                let dep_unit = &unit_graph.units[direct_dep.index];
 
                 let out = Placeholder::ca_output(&dep.drv_path, &OUTPUT_OUT).render();
 
@@ -538,13 +1043,26 @@ async fn main() -> eyre::Result<()> {
                     args.push_back("--extern".into());
                     args.push_back(
                         extern_declaration(
-                            crate_type,
+                            needs_rlib,
                             &direct_dep.extern_crate_name,
                             &out,
                             dep_base_name,
-                            &unit_graph.units[direct_dep.index],
+                            dep_unit,
                         )?
                         .into(),
+                    );
+                }
+                // An integration test finds its package's binaries through
+                // `CARGO_BIN_EXE_<name>`, which cargo sets at compile time.
+                if dep_unit.mode == CompileMode::Build
+                    && dep_unit.target.kind.iter().any(|kind| kind == "bin")
+                    && dep_unit.pkg_id == unit.pkg_id
+                {
+                    let mut exe = out.clone();
+                    exe.push(&dep_unit.target.name);
+                    env.insert(
+                        format!("CARGO_BIN_EXE_{}", dep_unit.target.name).into(),
+                        exe.into_bytes(),
                     );
                 }
                 if dep.meta.custom_output {
@@ -586,8 +1104,11 @@ async fn main() -> eyre::Result<()> {
                 args.push_back("proc_macro".into());
             }
 
+            // RUSTFLAGS and configuration come last, as cargo appends them.
+            add_args(&mut args, unit_rustflags.iter().cloned());
+
             env.insert("PATH".into(), path.into());
-            let builder = args.pop_front().unwrap();
+            let builder = args.pop_front().ok_or_eyre("empty rustc command line")?;
             (
                 Derivation {
                     name: StorePathName::from_str(drv_name).wrap_err("invalid derivation name")?,
@@ -601,8 +1122,6 @@ async fn main() -> eyre::Result<()> {
                     platform: PLATFORM.clone(),
                     builder,
                     args: args.into(),
-                    // TODO: cargo crate environment variables
-                    // (https://doc.rust-lang.org/cargo/reference/environment-variables.html)
                     env,
                     structured_attrs: None,
                 },
@@ -613,23 +1132,152 @@ async fn main() -> eyre::Result<()> {
             )
         };
 
+        if matches!(action, Action::Clippy { .. }) {
+            compile_drvs.insert(unit_idx, (drv.clone(), drv_name.to_owned()));
+        }
+        unit_envs.insert(unit_idx, drv.env.clone());
         let drv_path = store::add_drv_to_store(&mut store, &store_dir, drv, drv_name).await?;
-        drv_cache[unit_idx] = Some(UnitCache { drv_path, meta });
+        drv_cache[unit_idx] = Some(UnitCache {
+            drv_path,
+            meta,
+            src_path,
+        });
     }
 
-    for unit_idx in unit_graph.roots {
-        let drv_path = &drv_cache[unit_idx].as_ref().unwrap().drv_path;
-        println!("{}", store_dir.display(drv_path));
+    let cached = |idx: usize| drv_cache[idx].as_ref().ok_or_eyre("unit was not generated");
 
+    // The derivations each output stands for, by output name.
+    let mut results: Vec<(String, StorePath)> = Vec::new();
+    match &action {
+        Action::Build => {
+            for &unit_idx in &unit_graph.roots {
+                let name = unit_graph.units[unit_idx].target.name.clone();
+                if results.iter().any(|(existing, _)| *existing == name) {
+                    eyre::bail!("two root units are both named {name}");
+                }
+                results.push((name, cached(unit_idx)?.drv_path.clone()));
+            }
+        }
+        Action::Test { test_args } => {
+            let mut runs = Vec::new();
+            for (unit_idx, unit) in unit_graph.units.iter().enumerate() {
+                if unit.mode != CompileMode::Test {
+                    continue;
+                }
+                let compiled = cached(unit_idx)?;
+                let mut env = unit_envs.remove(&unit_idx).unwrap_or_default();
+                // Compile-time paths into other derivations, which the run
+                // neither has nor reads: OUT_DIR and CARGO_BIN_EXE_* are
+                // compiled in through env!.
+                env.retain(|key, _| {
+                    key.as_ref() != b"OUT_DIR" && !key.starts_with(b"CARGO_BIN_EXE_")
+                });
+                let drv = test_run_drv(&tools, &store_dir, unit, compiled, env, test_args)?;
+                let name = format!("{}-test-run", unit.target.name);
+                runs.push(store::add_drv_to_store(&mut store, &store_dir, drv, &name).await?);
+            }
+            let drv = collect_drv(&tools, "test", &runs)?;
+            results.push((
+                "test".to_owned(),
+                store::add_drv_to_store(&mut store, &store_dir, drv, "test").await?,
+            ));
+        }
+        Action::Clippy { clippy_args } => {
+            let mut config_dirs: HashMap<PathBuf, StorePath> = HashMap::new();
+            let mut lints = Vec::new();
+            for (unit_idx, unit) in unit_graph.units.iter().enumerate() {
+                let unit_meta = &package_metadata[&unit.pkg_id];
+                if !is_local(unit_meta)
+                    || !matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+                {
+                    continue;
+                }
+                let Some((drv, drv_name)) = compile_drvs.remove(&unit_idx) else {
+                    continue;
+                };
+                let package_root = unit_meta
+                    .manifest_path
+                    .parent()
+                    .ok_or_eyre("manifest has no parent directory")?;
+                let conf_dir = match clippy_config(package_root.as_std_path()) {
+                    Some(file) => {
+                        let dir = file.parent().ok_or_eyre("config has no directory")?;
+                        if !config_dirs.contains_key(dir) {
+                            let staged = tempfile::tempdir()?;
+                            let name = file.file_name().ok_or_eyre("config has no name")?;
+                            std::fs::copy(&file, staged.path().join(name))?;
+                            let stored =
+                                store::add_dir_to_store(&mut store, staged.path(), "clippy-conf")
+                                    .await?;
+                            config_dirs.insert(dir.to_path_buf(), stored);
+                        }
+                        config_dirs.get(dir)
+                    }
+                    None => None,
+                };
+                let drv = into_clippy_drv(drv, &tools, clippy_args, conf_dir, &store_dir)?;
+                let name = format!("{drv_name}-{}-clippy", unit.target.name);
+                lints.push(store::add_drv_to_store(&mut store, &store_dir, drv, &name).await?);
+            }
+            let drv = collect_drv(&tools, "clippy", &lints)?;
+            results.push((
+                "clippy".to_owned(),
+                store::add_drv_to_store(&mut store, &store_dir, drv, "clippy").await?,
+            ));
+        }
+    }
+
+    for (name, drv_path) in &results {
+        println!("{}", store_dir.display(drv_path));
         if store::is_in_derivation() {
-            // TODO: need more handling if there is both a lib and a bin of the same crate
-            let name = unit_graph.units[unit_idx].target.name.as_str();
             store::submit_wrapper(&mut store, &store_dir, &tools.ln, name, drv_path).await?;
         }
     }
 
-    // TODO: run the build if we are outside a derivation,
-    // attach to output if we are inside a derivation.
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn clippy_reads_the_build_graph_and_test_the_test_graph() -> eyre::Result<()> {
+        let (action, cargo) =
+            Action::parse(&strings(&["clippy", "--release", "--", "-D", "warnings"]))?;
+        assert!(
+            matches!(&action, Action::Clippy { clippy_args } if *clippy_args == ["-D", "warnings"])
+        );
+        assert_eq!(cargo, ["build", "--all-targets", "--release"]);
+
+        let (_, cargo) = Action::parse(&strings(&["clippy", "--lib"]))?;
+        assert_eq!(cargo, ["build", "--lib"]);
+
+        let (action, cargo) = Action::parse(&strings(&["test", "--no-run", "-p", "a"]))?;
+        assert!(matches!(&action, Action::Test { test_args } if test_args.is_empty()));
+        assert_eq!(cargo, ["test", "--no-run", "-p", "a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn build_passes_cargo_arguments_through() -> eyre::Result<()> {
+        let args = strings(&["build", "--target", "x86_64-unknown-linux-gnu"]);
+        let (action, cargo) = Action::parse(&args)?;
+        assert!(matches!(action, Action::Build));
+        assert_eq!(cargo, args);
+        assert_eq!(
+            flag_value(&cargo, "--target"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            flag_value(&strings(&["--target=wasm32-wasip1"]), "--target"),
+            Some("wasm32-wasip1")
+        );
+        assert!(Action::parse(&strings(&["doc"])).is_err());
+        Ok(())
+    }
 }

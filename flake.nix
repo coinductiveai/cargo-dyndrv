@@ -35,7 +35,7 @@
           # For some reason nixpkgs cargo will accept unstable features.
           # If it didn't we could use __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
           # or cargo (but not rustc) from fenix
-          inherit (pkgs.cargo-dyndrv) BUILD_WRAP ENV_WRAP TARGET_ENV;
+          inherit (pkgs.cargo-dyndrv) BUILD_WRAP ENV_WRAP TARGET_ENV TEST_RUN COLLECT;
         };
         cross =
           let
@@ -59,7 +59,7 @@
             "CARGO_TARGET_${pkgs'.stdenv.buildPlatform.rust.cargoEnvVarTarget}_LINKER" = HOST_CC;
             "CARGO_TARGET_${pkgs'.hostPlatform.rust.cargoEnvVarTarget}_LINKER" = lib.getExe pkgs'.stdenv.cc;
 
-            inherit (pkgs'.cargo-dyndrv) BUILD_WRAP ENV_WRAP TARGET_ENV;
+            inherit (pkgs'.cargo-dyndrv) BUILD_WRAP ENV_WRAP TARGET_ENV TEST_RUN COLLECT;
           };
       });
 
@@ -90,6 +90,8 @@
                 ./env-wrap
                 ./target-env
                 ./build-wrap
+                ./test-run
+                ./collect
               ];
             };
             cargoLock = {
@@ -106,6 +108,8 @@
               BUILD_WRAP = lib.getExe (makeHelper "build-wrap");
               ENV_WRAP = lib.getExe (makeHelper "env-wrap");
               TARGET_ENV = lib.getExe (makeHelper "target-env");
+              TEST_RUN = lib.getExe (makeHelper "test-run");
+              COLLECT = lib.getExe (makeHelper "collect");
 
               LN = lib.getExe' final.buildPackages.coreutils "ln";
             };

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    io::{Seek as _, SeekFrom},
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, LazyLock, OnceLock},
 };
@@ -18,6 +19,7 @@ use harmonia_utils_hash::Algorithm::SHA256;
 use tokio::sync::Mutex;
 
 use crate::{
+    package_files::PackageFiles,
     tools::{Tool, Tools},
     util::{CloneBytes, IntoBytes},
 };
@@ -47,43 +49,79 @@ pub fn daemon_path() -> PathBuf {
     }
 }
 
-pub async fn add_to_store_nar<T: DaemonStore>(
+/// Adds the source of `package` to the store, once per package root.
+///
+/// A registry package is already packaged, so its directory goes in as is.
+/// Any other package goes in as the files cargo would build it from.
+pub async fn add_package_source<T: DaemonStore>(
     store: &mut T,
-    real_path: PathBuf,
+    package: &cargo_metadata::Package,
     name: &str,
 ) -> eyre::Result<StorePath> {
     static CACHE_MUTEX: Mutex<Option<HashMap<PathBuf, StorePath>>> = Mutex::const_new(None);
     let mut guard = CACHE_MUTEX.lock().await;
     let cache = guard.get_or_insert_default();
 
-    if let Some(store_path) = cache.get(&real_path) {
-        Ok(store_path.clone())
-    } else {
-        // TODO: Don't put the entire nar in memory
-        let mut encoder = nix_nar::Encoder::new(&real_path)?;
-        let mut buf = Vec::new();
-        std::io::copy(&mut encoder, &mut buf)?;
-        let store_path = store
-            .add_ca_to_store(
-                name,
-                ContentAddressMethodAlgorithm::NixArchive(SHA256),
-                &Default::default(),
-                false,
-                buf.as_slice(),
-            )
-            .await?
-            .path;
-        cache.insert(real_path, store_path.clone());
-        Ok(store_path)
+    let manifest_path = package.manifest_path.as_std_path();
+    let root = manifest_path
+        .parent()
+        .ok_or_else(|| eyre::eyre!("manifest has no parent directory"))?
+        .to_path_buf();
+    if let Some(store_path) = cache.get(&root) {
+        return Ok(store_path.clone());
     }
+
+    let is_registry = package.source.as_ref().is_some_and(|source| {
+        source.repr.starts_with("registry+") || source.repr.starts_with("sparse+")
+    });
+    let staged;
+    let nar_root = if is_registry {
+        root.as_path()
+    } else {
+        staged = tempfile::tempdir()?;
+        PackageFiles::new(manifest_path)?.stage(staged.path())?;
+        staged.path()
+    };
+
+    let store_path = add_dir_to_store(store, nar_root, name).await?;
+    cache.insert(root, store_path.clone());
+    Ok(store_path)
+}
+
+/// Adds a directory to the store as a content-addressed NAR.
+pub async fn add_dir_to_store<T: DaemonStore>(
+    store: &mut T,
+    dir: &Path,
+    name: &str,
+) -> eyre::Result<StorePath> {
+    // Encode to a file and stream that to the daemon, so a large crate never
+    // sits in memory whole.
+    let mut nar = tempfile::tempfile()?;
+    std::io::copy(&mut nix_nar::Encoder::new(dir)?, &mut nar)?;
+    nar.seek(SeekFrom::Start(0))?;
+    let nar = tokio::io::BufReader::new(tokio::fs::File::from_std(nar));
+    Ok(store
+        .add_ca_to_store(
+            name,
+            ContentAddressMethodAlgorithm::NixArchive(SHA256),
+            &Default::default(),
+            false,
+            nar,
+        )
+        .await?
+        .path)
 }
 
 pub async fn add_drv_to_store<T: DaemonStore>(
     store: &mut T,
     store_dir: &StoreDir,
-    drv: Derivation,
+    mut drv: Derivation,
     drv_name: &str,
 ) -> eyre::Result<StorePath> {
+    // No binary cache holds these outputs, and asking every substituter about
+    // hundreds of them took minutes before the first build started. Nix reads
+    // any value but "1" as false.
+    drv.env.insert("allowSubstitutes".into(), "".into());
     let refs = drv.inputs.iter().map(|p| p.root_path().clone()).collect();
     let buf = harmonia_store_aterm::print_derivation_aterm(store_dir, &drv.into_full());
     Ok(store

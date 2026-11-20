@@ -15,6 +15,50 @@ replace instances of `rustPlatform.buildRustPackage` with `pkgs.buildDynamicCrat
 
 Then, add an argument `outputs = ["crate-name"];` with the name of the built crate.
 
+### Tests and clippy
+
+`cargoCommand` picks what the derivation stands for:
+
+- `"build"` (the default): one output per root target, named by `outputs`.
+- `"test"`: builds every test `cargo test` would and runs each in its own
+  derivation, from a writable copy of its package. One output, `test`.
+  `cargoCommandArgs` go to every test binary, like arguments after `--`.
+- `"clippy"`: runs clippy-driver over every local unit of
+  `cargo build --all-targets`, what `cargo clippy --all-targets` lints. One
+  output, `clippy`. `cargoCommandArgs` go to clippy-driver, for example
+  `[ "-D" "warnings" ]`. clippy-driver must sit next to rustc in the
+  toolchain.
+
+```nix
+clippy = pkgs.buildDynamicCrate {
+  pname = "app";
+  version = "0.1.0";
+  src = ./.;
+  cargoLock.lockFile = ./Cargo.lock;
+  cargoBuildFlags = [ "--workspace" ];
+  cargoCommand = "clippy";
+  cargoCommandArgs = [ "-D" "warnings" ];
+};
+```
+
+All three plan with the same flags, so a dependency compiled the same way is
+one derivation shared by the build, the tests and clippy. Dependencies are
+never built in check mode.
+
+### What matches cargo
+
+Each rustc call gets the flags cargo would give it: the profile (opt-level,
+debuginfo, LTO per unit, panic, codegen-units, debug assertions, overflow
+checks, strip), `[lints]`, `--check-cfg`, `--cap-lints allow` for
+dependencies, and `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`,
+`target.<triple>.rustflags` or `build.rustflags`. Build scripts and crates get
+cargo's environment variables. Not supported: `trim-paths`,
+`target.'cfg(..)'.rustflags`, crates with more than one crate type, doc tests.
+
+A path or git dependency's source is the files cargo would package
+(`include`/`exclude`, no nested packages), so a test fixture directory does
+not become a build input.
+
 If needed, add dependencies of each build script to a new `extern` field.
 The keys are the Cargo crate IDs, and the values are attrsets that may contain
 `path` and `env` keys for extra directories to add to the path and environment variables to set.

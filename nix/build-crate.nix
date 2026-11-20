@@ -4,7 +4,6 @@
   runCommand,
   buildPackages,
   rustPlatform,
-  cargo,
   writeExtern,
   cargo-dyndrv,
 }:
@@ -13,7 +12,16 @@
   pname ? "",
   version ? "",
   name ? "${pname}-${version}",
-  outputs,
+  # What cargo-dyndrv makes of the workspace:
+  # - "build": the selected packages. Each output names a root target.
+  # - "test": builds and runs every test `cargo test` would; one output, "test".
+  # - "clippy": lints every target `cargo clippy --all-targets` would; one
+  #   output, "clippy".
+  cargoCommand ? "build",
+  # After `--`: test binary arguments for "test", clippy-driver arguments
+  # such as [ "-D" "warnings" ] for "clippy".
+  cargoCommandArgs ? [ ],
+  outputs ? lib.optional (cargoCommand != "build") cargoCommand,
   ...
 }@args:
 let
@@ -22,13 +30,40 @@ let
     ln -s ${lib.getExe buildPackages.cargo-dyndrv} $out/bin/cargo
   '';
 
+  buildType = args.buildType or "release";
+
+  # The flags of nixpkgs' cargoBuildHook, so that every command plans the same
+  # graph and shares derivations with the others.
+  cargoFlags = [
+    "-j"
+    "$NIX_BUILD_CORES"
+    "--target"
+    stdenv.hostPlatform.rust.rustcTargetSpec
+    "--offline"
+  ]
+  ++ lib.optionals (buildType != "debug") [
+    "--profile"
+    buildType
+  ]
+  ++ lib.optional (args.buildNoDefaultFeatures or false) "--no-default-features"
+  ++ lib.optional (
+    args.buildFeatures or [ ] != [ ]
+  ) "--features=${lib.concatStringsSep "," args.buildFeatures}"
+  ++ (args.cargoBuildFlags or [ ]);
+
   baseDerivation = rustPlatform.buildRustPackage (
-    (lib.removeAttrs args [ "extern" ])
+    (lib.removeAttrs args [
+      "extern"
+      "cargoCommand"
+      "cargoCommandArgs"
+    ])
     // {
-      name = "cargo-dyndrv-build";
+      name = "cargo-dyndrv-${cargoCommand}";
 
       env = (args.env or { }) // {
-        CARGO = lib.getExe buildPackages.cargo;
+        # The cargo of the rust platform, not nixpkgs' default, so that the
+        # graph is planned by the toolchain that builds it.
+        CARGO = lib.getExe' rustPlatform.rust.cargo "cargo";
         EXTERN_PATH = writeExtern extern;
         HOST_CC = lib.getExe buildPackages.stdenv.cc;
         # NIX_BUILD_TOP seems like it would be convenient, but it is also set in dev shells
@@ -40,6 +75,14 @@ let
 
       # Each output is a derivation
       outputs = lib.map (name: "${name}.drv") outputs;
+
+      buildPhase = ''
+        runHook preBuild
+        cargo ${cargoCommand} ${lib.concatStringsSep " " cargoFlags} ${
+          lib.optionalString (cargoCommandArgs != [ ]) "-- ${lib.escapeShellArgs cargoCommandArgs}"
+        }
+        runHook postBuild
+      '';
 
       doCheck = false;
       dontInstall = false;
