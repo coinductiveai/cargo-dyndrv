@@ -105,17 +105,19 @@ impl DirectiveFiles {
                     push_arg(&mut self.link_bins, "-C", &format!("link-arg={}", value))?
                 }
                 "rustc-link-arg-bin" => {
-                    if let Some((bin_name, flag)) = value.split_once('=')
-                        && is_valid_bin_name(bin_name)
-                    {
-                        let file = match self.link_bin.entry(bin_name.to_owned()) {
-                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                let file = File::create_new(self.link_bin_dir.join(bin_name))?;
-                                entry.insert(file)
-                            }
-                        };
-                        push_arg(file, "-C", &format!("link-arg={}", flag))?;
+                    if let Some((bin_name, flag)) = value.split_once('=') {
+                        if is_valid_bin_name(bin_name) {
+                            let file = match self.link_bin.entry(bin_name.to_owned()) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let file = File::create_new(self.link_bin_dir.join(bin_name))?;
+                                    entry.insert(file)
+                                }
+                            };
+                            push_arg(file, "-C", &format!("link-arg={}", flag))?;
+                        }
                     }
                 }
                 "rustc-link-arg-tests" => {
@@ -147,10 +149,10 @@ impl DirectiveFiles {
                     error_msg = Some(value.to_string());
                 }
                 "metadata" => {
-                    if let Some(metadata_file) = &mut self.metadata
-                        && let Some((key, value)) = value.split_once('=')
-                    {
-                        push_metadata(metadata_file, &self.links_key, key, value)?;
+                    if let Some(metadata_file) = &mut self.metadata {
+                        if let Some((key, value)) = value.split_once('=') {
+                            push_metadata(metadata_file, &self.links_key, key, value)?;
+                        }
                     }
                 }
                 key => {
