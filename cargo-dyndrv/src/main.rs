@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Display,
-    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -31,6 +30,7 @@ use crate::{
 
 mod lto;
 mod manifest;
+mod metadata_hash;
 mod package_files;
 mod rustflags;
 mod store;
@@ -157,10 +157,28 @@ struct UnitCacheMeta {
 
 #[derive(Debug, Clone)]
 struct UnitCache {
+    /// Full derivation (`rlib` for libraries, executable/`.so` for others, run drv for build scripts).
     pub drv_path: StorePath,
+    /// Metadata-only (`-Z no-codegen`) derivation for pipelined library units (`lib` / `rlib`).
+    /// Downstream libraries depend on this instead of `drv_path`.
+    pub rmeta_drv_path: Option<StorePath>,
+    /// Deterministic SHA-256 hex digest of Cargo's unit identity, used for `-C metadata=`.
+    pub metadata_hash: String,
     pub meta: UnitCacheMeta,
     /// The package source the unit was built from.
     pub src_path: StorePath,
+}
+
+impl UnitCache {
+    /// The derivation to depend on: the full artifact when linking, or the
+    /// metadata-only derivation when pipelining a library.
+    fn dep_drv_path(&self, needs_rlib: bool) -> &StorePath {
+        if needs_rlib {
+            &self.drv_path
+        } else {
+            self.rmeta_drv_path.as_ref().unwrap_or(&self.drv_path)
+        }
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -542,6 +560,7 @@ fn into_clippy_drv(
     }
     args.extend(clippy_args.iter().cloned().map(bytes::Bytes::from));
     drv.args = args;
+    drv.env.remove(b"RUSTC_BOOTSTRAP".as_slice());
 
     if let Some(conf_dir) = conf_dir {
         drv.inputs
@@ -759,7 +778,29 @@ async fn main() -> eyre::Result<()> {
 
         let unit_rustflags = rustflags.for_unit(unit.platform.as_deref());
 
-        let (drv, meta) = if unit.mode == CompileMode::RunCustomBuild {
+        let crate_relative = unit
+            .target
+            .src_path
+            .strip_prefix(crate_root)
+            .wrap_err("internal: crate main is not in crate root???")?
+            .to_path_buf();
+
+        let direct_dep_hashes: Vec<(&str, &str)> = unit
+            .dependencies
+            .iter()
+            .map(|dep| {
+                let cached = drv_cache[dep.index]
+                    .as_ref()
+                    .ok_or_eyre("units out of order")?;
+                Ok((
+                    dep.extern_crate_name.as_str(),
+                    cached.metadata_hash.as_str(),
+                ))
+            })
+            .collect::<eyre::Result<_>>()?;
+        let metadata_hash = metadata_hash::compute(unit, &crate_relative, &direct_dep_hashes);
+
+        let (drv, rmeta_drv, meta) = if unit.mode == CompileMode::RunCustomBuild {
             // running build scripts always get HOST_CC/HOST_CXX, but if the target is local
             // (e.g. a build script for a dependency of a build script) its CC will be HOST_CC,
             // not the target CC
@@ -942,6 +983,7 @@ async fn main() -> eyre::Result<()> {
                     env,
                     structured_attrs: None,
                 },
+                None,
                 UnitCacheMeta {
                     custom_output: true,
                     has_links: unit_meta.links.is_some(),
@@ -959,17 +1001,17 @@ async fn main() -> eyre::Result<()> {
             };
             let crate_type = *crate_type;
             let local = is_local(unit_meta);
+            let is_pipelined_lib =
+                unit.mode == CompileMode::Build && matches!(crate_type, "lib" | "rlib");
+            // Linking needs the dependencies' full rlibs; libraries pipeline
+            // against upstream metadata-only derivations.
+            let needs_rlib = unit.is_executable()
+                || matches!(crate_type, "proc-macro" | "dylib" | "cdylib" | "staticlib");
 
             // nix derivation args start at argv[1], but we put rustc in here anyway.
             // It's easier to add the wrapper if needed
             let mut args = VecDeque::from([tools.rustc.real_path.clone_bytes()]);
             // rustc handles finding other source files for us
-            let crate_relative = unit
-                .target
-                .src_path
-                .strip_prefix(crate_root)
-                .wrap_err("internal: crate main is not in crate root???")?
-                .to_path_buf();
             {
                 let mut path = src_path.to_absolute_path(&store_dir);
                 path.push(&crate_relative);
@@ -1010,7 +1052,7 @@ async fn main() -> eyre::Result<()> {
             add_long(&mut args, "out-dir", &out_dir.display());
             if unit.mode == CompileMode::Check {
                 add_long(&mut args, "emit", &"metadata");
-            } else if crate_type == "lib" || crate_type == "rlib" {
+            } else if is_pipelined_lib {
                 add_long(&mut args, "emit", &"metadata,link");
             } else if named_executable {
                 let executable = out_dir.join(&unit.target.name);
@@ -1048,35 +1090,12 @@ async fn main() -> eyre::Result<()> {
                 add_long(&mut args, "cap-lints", &"allow");
             }
 
-            // The metadata keeps symbols of different builds of a crate apart.
-            // It hashes what the unit is, not where cargo found it, so that a
-            // new vendor directory does not rebuild every crate.
-            let dep_hash = {
-                let mut hasher = std::hash::DefaultHasher::new();
-                for direct_dep in &unit.dependencies {
-                    let dep = drv_cache[direct_dep.index]
-                        .as_ref()
-                        .ok_or_eyre("units out of order")?;
-                    Hash::hash(&dep.drv_path, &mut hasher);
-                }
-                Hash::hash(&src_path, &mut hasher);
-                crate_relative.hash(&mut hasher);
-                unit.target.kind.hash(&mut hasher);
-                unit.target.crate_types.hash(&mut hasher);
-                unit.target.name.hash(&mut hasher);
-                unit.target.edition.hash(&mut hasher);
-                unit.profile.hash(&mut hasher);
-                unit.platform.hash(&mut hasher);
-                unit.mode.hash(&mut hasher);
-                unit.features.hash(&mut hasher);
-                hasher.finish()
-            };
             // Notice that there is metadata but no extra-filename.
             // Since every crate goes in its own derivation with its own output directory,
             // there is no chance filenames will ever conflict.
             // Symbol names, on the other hand, are linked into the same binary,
             // so metadata is required to prevent linking conflicts.
-            add_codegen(&mut args, "metadata", &format_args!("{:016x}", dep_hash));
+            add_codegen(&mut args, "metadata", &metadata_hash);
             let base_name = if unit.mode != CompileMode::Test
                 && (crate_type == "lib" || crate_type == "rlib" || crate_type == "proc-macro")
             {
@@ -1091,42 +1110,40 @@ async fn main() -> eyre::Result<()> {
                 let dep = drv_cache[*transitive_dep]
                     .as_ref()
                     .ok_or_eyre("units out of order")?;
+                let dep_drv = dep.dep_drv_path(needs_rlib);
                 // Needed for either library deps or OUT_PATH
                 inputs.insert(SingleDerivedPath::Built {
-                    drv_path: Arc::new(SingleDerivedPath::Opaque(dep.drv_path.clone())),
+                    drv_path: Arc::new(SingleDerivedPath::Opaque(dep_drv.clone())),
                     output: OUTPUT_OUT.clone(),
                 });
 
                 if dep.meta.custom_output {
                     inputs.insert(SingleDerivedPath::Built {
-                        drv_path: Arc::new(SingleDerivedPath::Opaque(dep.drv_path.clone())),
+                        drv_path: Arc::new(SingleDerivedPath::Opaque(dep_drv.clone())),
                         output: OUTPUT_FLAGS.clone(),
                     });
 
-                    let flags = Placeholder::ca_output(&dep.drv_path, &OUTPUT_FLAGS).render();
+                    let flags = Placeholder::ca_output(dep_drv, &OUTPUT_FLAGS).render();
 
                     args.push_back(
                         format!("@{}", flags.join(SCRIPT_TRANSITIVE_ARGS).display()).into(),
                     );
                 } else {
-                    let placeholder = Placeholder::ca_output(&dep.drv_path, &OUTPUT_OUT).render();
+                    let placeholder = Placeholder::ca_output(dep_drv, &OUTPUT_OUT).render();
                     args.push_back("-L".into());
                     args.push_back(format!("dependency={}", placeholder.display()).into());
                 }
             }
 
-            // Linking needs the dependencies' rlibs; anything else reads only
-            // their metadata.
-            let needs_rlib = unit.is_executable()
-                || matches!(crate_type, "proc-macro" | "dylib" | "cdylib" | "staticlib");
             for direct_dep in &unit.dependencies {
                 // no need to add inputs here, they're already handled from transitive deps
                 let dep = drv_cache[direct_dep.index]
                     .as_ref()
                     .ok_or_eyre("units out of order")?;
                 let dep_unit = &unit_graph.units[direct_dep.index];
+                let dep_drv = dep.dep_drv_path(needs_rlib);
 
-                let out = Placeholder::ca_output(&dep.drv_path, &OUTPUT_OUT).render();
+                let out = Placeholder::ca_output(dep_drv, &OUTPUT_OUT).render();
 
                 if let Some(dep_base_name) = dep.meta.base_name.as_ref() {
                     args.push_back("--extern".into());
@@ -1157,7 +1174,7 @@ async fn main() -> eyre::Result<()> {
                 if dep.meta.custom_output {
                     inputs.insert(SingleDerivedPath::Opaque(tools.env_wrap.store_path.clone()));
                     env.insert("OUT_DIR".into(), out.into_bytes());
-                    let flags = Placeholder::ca_output(&dep.drv_path, &OUTPUT_FLAGS).render();
+                    let flags = Placeholder::ca_output(dep_drv, &OUTPUT_FLAGS).render();
 
                     // reversed since we're pushing from the front
                     args.push_front("--".into());
@@ -1241,24 +1258,40 @@ async fn main() -> eyre::Result<()> {
             // RUSTFLAGS and configuration come last, as cargo appends them.
             add_args(&mut args, unit_rustflags.iter().cloned());
 
+            // Both pipelined `rmeta` (`-Z no-codegen`) and `rlib` derivations
+            // set `RUSTC_BOOTSTRAP=1` so rustc produces identical crate SVHs.
+            if is_pipelined_lib {
+                env.insert("RUSTC_BOOTSTRAP".into(), "1".into());
+            }
+
             env.insert("PATH".into(), path.into());
             let builder = args.pop_front().ok_or_eyre("empty rustc command line")?;
+            let drv = Derivation {
+                name: StorePathName::from_str(&drv_name).wrap_err("invalid derivation name")?,
+                outputs: BTreeMap::from([(
+                    OUTPUT_OUT.clone(),
+                    DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+                )]),
+                inputs,
+                platform: PLATFORM.clone(),
+                builder,
+                args: args.into(),
+                env,
+                structured_attrs: None,
+            };
+            let rmeta_drv = if is_pipelined_lib {
+                let mut rmeta = drv.clone();
+                rmeta.name = StorePathName::from_str(&format!("{drv_name}-rmeta"))
+                    .wrap_err("invalid derivation name")?;
+                rmeta.args.push("-Z".into());
+                rmeta.args.push("no-codegen".into());
+                Some(rmeta)
+            } else {
+                None
+            };
             (
-                Derivation {
-                    name: StorePathName::from_str(&drv_name).wrap_err("invalid derivation name")?,
-                    outputs: BTreeMap::from([(
-                        OUTPUT_OUT.clone(),
-                        DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(
-                            SHA256,
-                        )),
-                    )]),
-                    inputs,
-                    platform: PLATFORM.clone(),
-                    builder,
-                    args: args.into(),
-                    env,
-                    structured_attrs: None,
-                },
+                drv,
+                rmeta_drv,
                 UnitCacheMeta {
                     base_name,
                     ..Default::default()
@@ -1270,9 +1303,23 @@ async fn main() -> eyre::Result<()> {
             compile_drvs.insert(unit_idx, (drv.clone(), drv_name.clone()));
         }
         unit_envs.insert(unit_idx, drv.env.clone());
+        let rmeta_drv_path = match rmeta_drv {
+            Some(rmeta) => Some(
+                store::add_drv_to_store(
+                    &mut store,
+                    &store_dir,
+                    rmeta,
+                    &format!("{drv_name}-rmeta"),
+                )
+                .await?,
+            ),
+            None => None,
+        };
         let drv_path = store::add_drv_to_store(&mut store, &store_dir, drv, &drv_name).await?;
         drv_cache[unit_idx] = Some(UnitCache {
             drv_path,
+            rmeta_drv_path,
+            metadata_hash,
             meta,
             src_path,
         });

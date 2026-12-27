@@ -108,6 +108,12 @@ pub enum TrimPaths {
     List(Vec<String>),
 }
 
+impl Default for TrimPaths {
+    fn default() -> Self {
+        Self::Named("none".to_owned())
+    }
+}
+
 impl TrimPaths {
     pub fn is_none(&self) -> bool {
         match self {
@@ -136,6 +142,7 @@ pub struct Profile {
     /// Unstable `profile-rustflags`; absent when empty.
     #[serde(default)]
     pub rustflags: Vec<String>,
+    #[serde(default)]
     pub trim_paths: TrimPaths,
 }
 
