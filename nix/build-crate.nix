@@ -33,12 +33,27 @@
   # Extra flags for "test" (cargo flags before `--`, and optionally `"--"`
   # followed by test binary arguments such as `[ "--workspace" "--" "--nocapture" ]`).
   cargoTestFlags ? [ ],
+  # Cargo profile to build with. "release" by default; "debug" or "dev" uses
+  # `[profile.dev]` (omits `--profile`/`--release`).
+  buildType ? "release",
   # Optional fast linker package (e.g. `pkgs.wild` or `pkgs.mold`) or path to
   # linker binary used for binary/dylib/proc-macro links.
   linker ? null,
   # Whether generated crate derivations may substitute from CA binary caches
   # (e.g. Harmonia `/build-trace-v2/*.doi`).
+  # - `true` (default): `"deps"` (substitute third-party deps, skip local workspace crates)
+  # - `false`: `"0"` (disable substitutes on all drvs)
+  # - `"0"` | `"deps"` | `"1"` | `"all"`: passed directly to `CARGO_DYNDRV_ALLOW_SUBSTITUTES`
   allowSubstitutes ? true,
+  # Set `preferLocalBuild = true` on local workspace crate derivations so small
+  # workspace edits build locally without SSH copy overhead while third-party
+  # deps can still offload to remote builders.
+  preferLocalWorkspace ? false,
+  # Emit separate `-rmeta` (`-Z no-codegen`) derivations for non-`opt-level=0`
+  # libraries to pipeline metadata ahead of codegen.
+  pipelineRmeta ? false,
+  # Optional parallel rustc frontend thread count (`-Z threads=<N>`).
+  rustcThreads ? null,
   outputs ? lib.optional (cargoCommand != "build") cargoCommand,
   ...
 }@args:
@@ -47,8 +62,6 @@ let
     mkdir -p $out/bin
     ln -s ${lib.getExe buildPackages.cargo-dyndrv} $out/bin/cargo
   '';
-
-  buildType = args.buildType or "release";
 
   # Split a flag list at the first `"--"` into cargo flags and post-`--` args.
   splitAtDoubleDash =
@@ -87,7 +100,7 @@ let
     stdenv.hostPlatform.rust.rustcTargetSpec
     "--offline"
   ]
-  ++ lib.optionals (buildType != "debug") [
+  ++ lib.optionals (buildType != "debug" && buildType != "dev") [
     "--profile"
     buildType
   ]
@@ -105,8 +118,12 @@ let
       "cargoCommandArgs"
       "cargoClippyFlags"
       "cargoTestFlags"
+      "buildType"
       "linker"
       "allowSubstitutes"
+      "preferLocalWorkspace"
+      "pipelineRmeta"
+      "rustcThreads"
     ])
     // {
       name = "cargo-dyndrv-${cargoCommand}";
@@ -122,7 +139,22 @@ let
           HOST_CC = lib.getExe buildPackages.stdenv.cc;
           # NIX_BUILD_TOP seems like it would be convenient, but it is also set in dev shells
           CARGO_DYNDRV_IN_DRV = "";
-          CARGO_DYNDRV_ALLOW_SUBSTITUTES = if allowSubstitutes then "1" else "0";
+          CARGO_DYNDRV_ALLOW_SUBSTITUTES =
+            if builtins.isString allowSubstitutes then
+              allowSubstitutes
+            else if allowSubstitutes then
+              "deps"
+            else
+              "0";
+        }
+        // lib.optionalAttrs preferLocalWorkspace {
+          CARGO_DYNDRV_PREFER_LOCAL_WORKSPACE = "1";
+        }
+        // lib.optionalAttrs pipelineRmeta {
+          CARGO_DYNDRV_PIPELINE_RMETA = "1";
+        }
+        // lib.optionalAttrs (rustcThreads != null) {
+          CARGO_DYNDRV_RUSTC_THREADS = toString rustcThreads;
         }
         // lib.optionalAttrs (linker != null) {
           CARGO_DYNDRV_LINKER =

@@ -38,10 +38,48 @@ pub fn is_in_derivation() -> bool {
     *VALUE.get_or_init(|| std::env::var_os("CARGO_DYNDRV_IN_DRV").is_some())
 }
 
-pub fn allow_substitutes() -> bool {
-    static VALUE: OnceLock<bool> = OnceLock::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowSubstitutes {
+    Never,
+    DepsOnly,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrvKind {
+    /// Trivial helper derivations (`collect`, `target-env`, `submit_wrapper`):
+    /// always built locally and never substituted.
+    Trivial,
+    /// Local workspace / path crate derivations.
+    Local,
+    /// Third-party registry or git dependency derivations.
+    Dependency,
+}
+
+impl AllowSubstitutes {
+    fn from_value(value: Option<&str>) -> Self {
+        match value {
+            Some("1" | "all") => Self::All,
+            Some("deps") => Self::DepsOnly,
+            _ => Self::Never,
+        }
+    }
+
+    pub fn allows(self, kind: DrvKind) -> bool {
+        match (self, kind) {
+            (_, DrvKind::Trivial) => false,
+            (Self::Never, _) => false,
+            (Self::DepsOnly, DrvKind::Dependency) => true,
+            (Self::DepsOnly, DrvKind::Local) => false,
+            (Self::All, DrvKind::Local | DrvKind::Dependency) => true,
+        }
+    }
+}
+
+pub fn allow_substitutes() -> AllowSubstitutes {
+    static VALUE: OnceLock<AllowSubstitutes> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        allow_substitutes_from_value(
+        AllowSubstitutes::from_value(
             std::env::var("CARGO_DYNDRV_ALLOW_SUBSTITUTES")
                 .ok()
                 .as_deref(),
@@ -49,8 +87,38 @@ pub fn allow_substitutes() -> bool {
     })
 }
 
-fn allow_substitutes_from_value(value: Option<&str>) -> bool {
+pub fn prefer_local_workspace() -> bool {
+    static VALUE: OnceLock<bool> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        prefer_local_workspace_from_value(
+            std::env::var("CARGO_DYNDRV_PREFER_LOCAL_WORKSPACE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn prefer_local_workspace_from_value(value: Option<&str>) -> bool {
     matches!(value, Some("1"))
+}
+
+/// Applies Nix scheduling attributes (`allowSubstitutes`, `preferLocalBuild`)
+/// to `drv` based on its `DrvKind`.
+pub fn apply_scheduling_env(
+    drv: &mut Derivation,
+    kind: DrvKind,
+    allow_substitutes: AllowSubstitutes,
+    prefer_local_workspace: bool,
+) {
+    if !allow_substitutes.allows(kind) {
+        // Without a CA-capable binary cache (or for local/trivial drvs), asking
+        // every substituter about derivations wastes seconds on 404s. Nix reads
+        // any value but "1" as false.
+        drv.env.insert("allowSubstitutes".into(), "".into());
+    }
+    if kind == DrvKind::Trivial || (kind == DrvKind::Local && prefer_local_workspace) {
+        drv.env.insert("preferLocalBuild".into(), "1".into());
+    }
 }
 
 pub fn daemon_path() -> PathBuf {
@@ -65,12 +133,25 @@ pub fn daemon_path() -> PathBuf {
     }
 }
 
+/// If `root` is already a direct child of `store_dir` (e.g.
+/// `/nix/store/<hash>-<crate>-<ver>`, as produced by `craneLib.vendorCargoDeps`),
+/// parses and returns its `StorePath` with zero NAR encoding and zero daemon RPC.
+fn existing_store_path(store_dir: &StoreDir, root: &Path) -> Option<StorePath> {
+    if root.parent() != Some(store_dir.to_path()) {
+        return None;
+    }
+    store_dir.parse(root.to_str()?).ok()
+}
+
 /// Adds the source of `package` to the store, once per package root.
 ///
-/// A registry package is already packaged, so its directory goes in as is.
-/// Any other package goes in as the files cargo would build it from.
+/// A package whose canonical root is already a direct child of `store_dir` is
+/// reused directly without NAR encoding or daemon RPC. A registry package is
+/// already packaged, so its directory goes in as is. Any other package goes in
+/// as the files cargo would build it from.
 pub async fn add_package_source<T: DaemonStore>(
     store: &mut T,
+    store_dir: &StoreDir,
     package: &cargo_metadata::Package,
     name: &str,
 ) -> eyre::Result<StorePath> {
@@ -89,6 +170,10 @@ pub async fn add_package_source<T: DaemonStore>(
         .wrap_err_with(|| format!("canonicalizing package root {}", raw_root.display()))?;
     if let Some(store_path) = cache.get(&root) {
         return Ok(store_path.clone());
+    }
+    if let Some(store_path) = existing_store_path(store_dir, &root) {
+        cache.insert(root, store_path.clone());
+        return Ok(store_path);
     }
 
     let is_registry = package.source.as_ref().is_some_and(|source| {
@@ -194,13 +279,14 @@ pub async fn add_drv_to_store<T: DaemonStore>(
     store_dir: &StoreDir,
     mut drv: Derivation,
     drv_name: &str,
+    kind: DrvKind,
 ) -> eyre::Result<StorePath> {
-    if !allow_substitutes() {
-        // Without a CA-capable binary cache, asking every substituter about
-        // hundreds of crate derivations took minutes before the first build
-        // started. Nix reads any value but "1" as false.
-        drv.env.insert("allowSubstitutes".into(), "".into());
-    }
+    apply_scheduling_env(
+        &mut drv,
+        kind,
+        allow_substitutes(),
+        prefer_local_workspace(),
+    );
     let refs = drv.inputs.iter().map(|p| p.root_path().clone()).collect();
     let buf = harmonia_store_aterm::print_derivation_aterm(store_dir, &drv.into_full());
     Ok(store
@@ -261,7 +347,8 @@ pub async fn submit_wrapper<T: DaemonStore>(
         structured_attrs: None,
     };
 
-    let wrapper_drv_path = add_drv_to_store(store, store_dir, wrapper_drv, &drv_name).await?;
+    let wrapper_drv_path =
+        add_drv_to_store(store, store_dir, wrapper_drv, &drv_name, DrvKind::Trivial).await?;
 
     store
         .submit_output(
@@ -322,7 +409,7 @@ pub async fn target_env_drv<T: DaemonStore>(
         structured_attrs: None,
     };
 
-    let path = add_drv_to_store(store, store_dir, drv, &name).await?;
+    let path = add_drv_to_store(store, store_dir, drv, &name, DrvKind::Trivial).await?;
     cache.insert(target.clone(), path.clone());
     Ok(path)
 }
@@ -333,12 +420,133 @@ mod tests {
     use std::io::Read as _;
 
     #[test]
-    fn allow_substitutes_only_enabled_for_one() {
-        assert!(!allow_substitutes_from_value(None));
-        assert!(!allow_substitutes_from_value(Some("")));
-        assert!(!allow_substitutes_from_value(Some("0")));
-        assert!(!allow_substitutes_from_value(Some("true")));
-        assert!(allow_substitutes_from_value(Some("1")));
+    fn allow_substitutes_modes() {
+        assert_eq!(AllowSubstitutes::from_value(None), AllowSubstitutes::Never);
+        assert_eq!(
+            AllowSubstitutes::from_value(Some("")),
+            AllowSubstitutes::Never
+        );
+        assert_eq!(
+            AllowSubstitutes::from_value(Some("0")),
+            AllowSubstitutes::Never
+        );
+        assert_eq!(
+            AllowSubstitutes::from_value(Some("true")),
+            AllowSubstitutes::Never
+        );
+        assert_eq!(
+            AllowSubstitutes::from_value(Some("deps")),
+            AllowSubstitutes::DepsOnly
+        );
+        assert_eq!(
+            AllowSubstitutes::from_value(Some("1")),
+            AllowSubstitutes::All
+        );
+        assert_eq!(
+            AllowSubstitutes::from_value(Some("all")),
+            AllowSubstitutes::All
+        );
+
+        // Trivial derivations never substitute in any mode.
+        assert!(!AllowSubstitutes::Never.allows(DrvKind::Trivial));
+        assert!(!AllowSubstitutes::DepsOnly.allows(DrvKind::Trivial));
+        assert!(!AllowSubstitutes::All.allows(DrvKind::Trivial));
+
+        // Never disables all derivations.
+        assert!(!AllowSubstitutes::Never.allows(DrvKind::Local));
+        assert!(!AllowSubstitutes::Never.allows(DrvKind::Dependency));
+
+        // DepsOnly enables substitutes only for third-party deps.
+        assert!(!AllowSubstitutes::DepsOnly.allows(DrvKind::Local));
+        assert!(AllowSubstitutes::DepsOnly.allows(DrvKind::Dependency));
+
+        // All enables substitutes for both local and dependency crates.
+        assert!(AllowSubstitutes::All.allows(DrvKind::Local));
+        assert!(AllowSubstitutes::All.allows(DrvKind::Dependency));
+    }
+
+    #[test]
+    fn scheduling_env_sets_prefer_local_and_allow_substitutes() -> eyre::Result<()> {
+        let make_drv = || -> eyre::Result<Derivation> {
+            Ok(Derivation {
+                name: StorePathName::from_str("demo-0.1.0")?,
+                outputs: BTreeMap::new(),
+                inputs: BTreeSet::new(),
+                platform: PLATFORM.clone(),
+                builder: "/bin/sh".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                structured_attrs: None,
+            })
+        };
+
+        // Trivial drvs (collect, target-env, submit_wrapper) ALWAYS get
+        // preferLocalBuild=1 and allowSubstitutes="", even when All is enabled.
+        let mut trivial = make_drv()?;
+        apply_scheduling_env(&mut trivial, DrvKind::Trivial, AllowSubstitutes::All, false);
+        assert_eq!(
+            trivial.env.get(b"preferLocalBuild".as_slice()),
+            Some(&bytes::Bytes::from_static(b"1"))
+        );
+        assert_eq!(
+            trivial.env.get(b"allowSubstitutes".as_slice()),
+            Some(&bytes::Bytes::from_static(b""))
+        );
+
+        // Local crate with DepsOnly + prefer_local_workspace=true.
+        let mut local = make_drv()?;
+        apply_scheduling_env(&mut local, DrvKind::Local, AllowSubstitutes::DepsOnly, true);
+        assert_eq!(
+            local.env.get(b"preferLocalBuild".as_slice()),
+            Some(&bytes::Bytes::from_static(b"1"))
+        );
+        assert_eq!(
+            local.env.get(b"allowSubstitutes".as_slice()),
+            Some(&bytes::Bytes::from_static(b""))
+        );
+
+        // Dependency crate with DepsOnly + prefer_local_workspace=true:
+        // substitutes allowed (no allowSubstitutes="" override), and NOT preferLocalBuild.
+        let mut dep = make_drv()?;
+        apply_scheduling_env(
+            &mut dep,
+            DrvKind::Dependency,
+            AllowSubstitutes::DepsOnly,
+            true,
+        );
+        assert!(!dep.env.contains_key(b"preferLocalBuild".as_slice()));
+        assert!(!dep.env.contains_key(b"allowSubstitutes".as_slice()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn existing_store_path_matches_direct_store_children_only() -> eyre::Result<()> {
+        let store_dir = StoreDir::default();
+
+        // Direct child of /nix/store (e.g. craneLib.vendorCargoDeps symlink target).
+        let direct = Path::new("/nix/store/00000000000000000000000000000001-serde-1.0.219");
+        let parsed = existing_store_path(&store_dir, direct)
+            .expect("direct child of store_dir should hit fast path");
+        assert_eq!(
+            parsed.to_string(),
+            "00000000000000000000000000000001-serde-1.0.219"
+        );
+
+        // Subdirectory inside a store path must NOT hit the fast path.
+        let nested =
+            Path::new("/nix/store/00000000000000000000000000000001-workspace/crates/my-crate");
+        assert!(existing_store_path(&store_dir, nested).is_none());
+
+        // Path outside the store must NOT hit the fast path.
+        let outside = Path::new("/tmp/my-crate");
+        assert!(existing_store_path(&store_dir, outside).is_none());
+
+        // Invalid store path name directly under /nix/store must NOT hit the fast path.
+        let invalid = Path::new("/nix/store/not-a-valid-store-path");
+        assert!(existing_store_path(&store_dir, invalid).is_none());
+
+        Ok(())
     }
 
     #[test]

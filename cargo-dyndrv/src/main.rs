@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Display,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -22,7 +23,7 @@ use crate::{
     lto::Lto,
     manifest::Manifest,
     rustflags::RustFlags,
-    store::{OUTPUT_FLAGS, OUTPUT_OUT, PLATFORM},
+    store::{DrvKind, OUTPUT_FLAGS, OUTPUT_OUT, PLATFORM},
     tools::Tools,
     unit_graph::{CompileMode, Unit, UnitGraph},
     util::{CloneBytes as _, IntoBytes as _},
@@ -575,6 +576,37 @@ fn clippy_config(package_root: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Whether a unit should emit a separate pipelined `-rmeta` (`-Z no-codegen`)
+/// derivation. Gated on `CARGO_DYNDRV_PIPELINE_RMETA=1` and never enabled for
+/// `opt-level = 0` builds where frontend time dominates codegen.
+fn should_pipeline_rmeta(pipeline_rmeta: bool, unit: &Unit, crate_types: &[&str]) -> bool {
+    pipeline_rmeta
+        && unit.mode == CompileMode::Build
+        && unit.profile.opt_level != "0"
+        && crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"))
+}
+
+fn parse_rustc_threads(value: Option<&str>) -> eyre::Result<Option<NonZeroUsize>> {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let n: NonZeroUsize = raw
+        .parse()
+        .wrap_err_with(|| format!("invalid CARGO_DYNDRV_RUSTC_THREADS value `{raw}`"))?;
+    Ok(Some(n))
+}
+
+fn apply_rustc_threads(
+    args: &mut VecDeque<bytes::Bytes>,
+    env: &mut BTreeMap<bytes::Bytes, bytes::Bytes>,
+    rustc_threads: Option<NonZeroUsize>,
+) {
+    if let Some(threads) = rustc_threads {
+        add_args(args, ["-Z".to_owned(), format!("threads={threads}")]);
+        env.insert("RUSTC_BOOTSTRAP".into(), "1".into());
+    }
+}
+
 /// Turns a rustc derivation into one that runs clippy over the same crate:
 /// clippy-driver takes rustc's arguments, emits only metadata, and adds the
 /// clippy arguments.
@@ -602,17 +634,31 @@ fn into_clippy_drv(
         .insert(SingleDerivedPath::Opaque(clippy_driver.store_path.clone()));
 
     let mut args = Vec::with_capacity(drv.args.len() + clippy_args.len());
-    for arg in std::mem::take(&mut drv.args) {
+    let mut iter = std::mem::take(&mut drv.args).into_iter();
+    while let Some(arg) = iter.next() {
         if arg.starts_with(b"--emit=") {
             args.push("--emit=metadata".into());
+        } else if arg.as_ref() == b"-Z" {
+            // Strip internal `-Z threads=<N>` since clippy strips internal `RUSTC_BOOTSTRAP`.
+            if let Some(next) = iter.next() {
+                if !next.starts_with(b"threads=") {
+                    args.push(arg);
+                    args.push(next);
+                }
+            } else {
+                args.push(arg);
+            }
+        } else if arg.starts_with(b"-Zthreads=") {
+            continue;
         } else {
             args.push(arg);
         }
     }
     args.extend(clippy_args.iter().cloned().map(bytes::Bytes::from));
     drv.args = args;
-    // Strip our internal `RUSTC_BOOTSTRAP=1` (injected for pipelined `-Z no-codegen`),
-    // but preserve any `RUSTC_BOOTSTRAP` explicitly set in the user's environment.
+    // Strip our internal `RUSTC_BOOTSTRAP=1` (injected for pipelined `-Z no-codegen`
+    // or `-Z threads=<N>`), but preserve any `RUSTC_BOOTSTRAP` explicitly set in
+    // the user's environment.
     match user_rustc_bootstrap {
         Some(value) => {
             drv.env.insert("RUSTC_BOOTSTRAP".into(), value.clone());
@@ -665,7 +711,10 @@ fn collect_drv(tools: &Tools, name: &str, outputs: &[StorePath]) -> eyre::Result
         platform: PLATFORM.clone(),
         builder: tools.collect.real_path.clone_bytes(),
         args,
-        env: BTreeMap::new(),
+        env: BTreeMap::from([
+            ("preferLocalBuild".into(), "1".into()),
+            ("allowSubstitutes".into(), "".into()),
+        ]),
         structured_attrs: None,
     })
 }
@@ -798,6 +847,9 @@ async fn main() -> eyre::Result<()> {
         (units, transitive_deps)
     };
 
+    let pipeline_rmeta = std::env::var("CARGO_DYNDRV_PIPELINE_RMETA").as_deref() == Ok("1");
+    let rustc_threads =
+        parse_rustc_threads(std::env::var("CARGO_DYNDRV_RUSTC_THREADS").ok().as_deref())?;
     let base_env = tools.base_environment();
 
     let mut manifests: HashMap<PathBuf, Manifest> = HashMap::new();
@@ -823,8 +875,13 @@ async fn main() -> eyre::Result<()> {
 
         let drv_name = clean_drv_name(&unit_meta.name, &unit_meta.version.to_string());
 
-        let src_path =
-            store::add_package_source(&mut store, unit_meta, &format!("{}-src", drv_name)).await?;
+        let src_path = store::add_package_source(
+            &mut store,
+            &store_dir,
+            unit_meta,
+            &format!("{}-src", drv_name),
+        )
+        .await?;
 
         let mut path: bytes::BytesMut = tools.rustc.path_entry().into();
 
@@ -1079,8 +1136,7 @@ async fn main() -> eyre::Result<()> {
             }
             let local = is_local(unit_meta);
             let has_rlib = crate_types.iter().any(|t| matches!(*t, "lib" | "rlib"));
-            let is_pipelined_lib = unit.mode == CompileMode::Build
-                && crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"));
+            let is_pipelined_lib = should_pipeline_rmeta(pipeline_rmeta, unit, &crate_types);
             // Linking needs the dependencies' full rlibs; pure libraries pipeline
             // against upstream metadata-only derivations.
             let needs_rlib = unit.is_executable()
@@ -1348,6 +1404,9 @@ async fn main() -> eyre::Result<()> {
             // RUSTFLAGS and configuration come last, as cargo appends them.
             add_args(&mut args, unit_rustflags.iter().cloned());
 
+            // Parallel rustc frontend (`-Z threads=<N>`) when requested.
+            apply_rustc_threads(&mut args, &mut env, rustc_threads);
+
             // Both pipelined `rmeta` (`-Z no-codegen`) and `rlib` derivations
             // set `RUSTC_BOOTSTRAP=1` so rustc produces identical crate SVHs.
             if is_pipelined_lib {
@@ -1393,6 +1452,11 @@ async fn main() -> eyre::Result<()> {
             compile_drvs.insert(unit_idx, (drv.clone(), drv_name.clone()));
         }
         unit_envs.insert(unit_idx, drv.env.clone());
+        let drv_kind = if is_local(unit_meta) {
+            DrvKind::Local
+        } else {
+            DrvKind::Dependency
+        };
         let rmeta_drv_path = match rmeta_drv {
             Some(rmeta) => Some(
                 store::add_drv_to_store(
@@ -1400,12 +1464,14 @@ async fn main() -> eyre::Result<()> {
                     &store_dir,
                     rmeta,
                     &format!("{drv_name}-rmeta"),
+                    drv_kind,
                 )
                 .await?,
             ),
             None => None,
         };
-        let drv_path = store::add_drv_to_store(&mut store, &store_dir, drv, &drv_name).await?;
+        let drv_path =
+            store::add_drv_to_store(&mut store, &store_dir, drv, &drv_name, drv_kind).await?;
         drv_cache[unit_idx] = Some(UnitCache {
             drv_path,
             rmeta_drv_path,
@@ -1453,12 +1519,20 @@ async fn main() -> eyre::Result<()> {
                     test_args,
                 )?;
                 let name = format!("{}-test-run", unit.target.name);
-                runs.push(store::add_drv_to_store(&mut store, &store_dir, drv, &name).await?);
+                let test_kind = if is_local(&package_metadata[&unit.pkg_id]) {
+                    DrvKind::Local
+                } else {
+                    DrvKind::Dependency
+                };
+                runs.push(
+                    store::add_drv_to_store(&mut store, &store_dir, drv, &name, test_kind).await?,
+                );
             }
             let drv = collect_drv(&tools, "test", &runs)?;
             results.push((
                 "test".to_owned(),
-                store::add_drv_to_store(&mut store, &store_dir, drv, "test").await?,
+                store::add_drv_to_store(&mut store, &store_dir, drv, "test", DrvKind::Trivial)
+                    .await?,
             ));
         }
         Action::Clippy { clippy_args } => {
@@ -1503,12 +1577,16 @@ async fn main() -> eyre::Result<()> {
                     base_env.get(b"RUSTC_BOOTSTRAP".as_slice()),
                 )?;
                 let name = format!("{drv_name}-{}-clippy", unit.target.name);
-                lints.push(store::add_drv_to_store(&mut store, &store_dir, drv, &name).await?);
+                lints.push(
+                    store::add_drv_to_store(&mut store, &store_dir, drv, &name, DrvKind::Local)
+                        .await?,
+                );
             }
             let drv = collect_drv(&tools, "clippy", &lints)?;
             results.push((
                 "clippy".to_owned(),
-                store::add_drv_to_store(&mut store, &store_dir, drv, "clippy").await?,
+                store::add_drv_to_store(&mut store, &store_dir, drv, "clippy", DrvKind::Trivial)
+                    .await?,
             ));
         }
     }
@@ -1823,6 +1901,173 @@ mod tests {
             ]
         );
         assert_eq!(clippy_drv.name.as_ref(), "demo-0.1.0-clippy");
+        Ok(())
+    }
+
+    #[test]
+    fn should_pipeline_rmeta_gates_on_flag_and_opt_level() {
+        let mut rlib_dev = make_unit(&["lib"], &["lib"], "foo", CompileMode::Build);
+        let mut rlib_rel = make_unit(&["lib"], &["lib"], "foo", CompileMode::Build);
+        rlib_rel.profile.opt_level = "2".to_owned();
+        let mut bin_rel = make_unit(&["bin"], &["bin"], "app", CompileMode::Build);
+        bin_rel.profile.opt_level = "2".to_owned();
+
+        // Disabled by default (pipeline_rmeta = false).
+        assert!(!should_pipeline_rmeta(
+            false,
+            &rlib_rel,
+            &rlib_rel.crate_types()
+        ));
+        // Never enabled for opt-level = "0" even when pipeline_rmeta = true.
+        assert!(!should_pipeline_rmeta(
+            true,
+            &rlib_dev,
+            &rlib_dev.crate_types()
+        ));
+        // Enabled for pure lib/rlib with opt-level != "0" when pipeline_rmeta = true.
+        assert!(should_pipeline_rmeta(
+            true,
+            &rlib_rel,
+            &rlib_rel.crate_types()
+        ));
+        // Never enabled for binaries.
+        assert!(!should_pipeline_rmeta(
+            true,
+            &bin_rel,
+            &bin_rel.crate_types()
+        ));
+        // Never enabled for test mode.
+        rlib_dev.mode = CompileMode::Test;
+        rlib_dev.profile.opt_level = "2".to_owned();
+        assert!(!should_pipeline_rmeta(
+            true,
+            &rlib_dev,
+            &rlib_dev.crate_types()
+        ));
+    }
+
+    #[test]
+    fn rustc_threads_adds_z_threads_and_bootstrap_and_clippy_strips_both() -> eyre::Result<()> {
+        assert_eq!(parse_rustc_threads(None)?, None);
+        assert_eq!(parse_rustc_threads(Some(""))?, None);
+        assert_eq!(parse_rustc_threads(Some("  "))?, None);
+        assert!(parse_rustc_threads(Some("0")).is_err());
+        assert!(parse_rustc_threads(Some("abc")).is_err());
+        let threads = parse_rustc_threads(Some("8"))?;
+        assert_eq!(threads.map(NonZeroUsize::get), Some(8));
+
+        let mut args = VecDeque::from([
+            bytes::Bytes::from("--emit=metadata,link"),
+            bytes::Bytes::from("--crate-name=demo"),
+        ]);
+        let mut env = BTreeMap::new();
+        apply_rustc_threads(&mut args, &mut env, threads);
+        assert_eq!(
+            args,
+            VecDeque::from([
+                bytes::Bytes::from("--emit=metadata,link"),
+                bytes::Bytes::from("--crate-name=demo"),
+                bytes::Bytes::from("-Z"),
+                bytes::Bytes::from("threads=8"),
+            ])
+        );
+        assert_eq!(
+            env.get(b"RUSTC_BOOTSTRAP".as_slice()),
+            Some(&bytes::Bytes::from_static(b"1"))
+        );
+
+        let store_dir = StoreDir::default();
+        let make_tool = |sp: &str, rel: &str| -> eyre::Result<tools::Tool> {
+            let store_path = StorePath::from_str(sp)?;
+            let real_path = store_path.to_absolute_path(&store_dir).join(rel);
+            Ok(tools::Tool {
+                store_path,
+                real_path,
+            })
+        };
+        let rustc = make_tool("00000000000000000000000000000001-rustc-1.97.1", "bin/rustc")?;
+        let clippy = make_tool(
+            "00000000000000000000000000000002-clippy-1.97.1",
+            "bin/clippy-driver",
+        )?;
+        let dummy = make_tool("00000000000000000000000000000003-dummy", "bin/dummy")?;
+        let tools = Tools {
+            rustc: rustc.clone(),
+            clippy_driver: Some(clippy),
+            rustdoc: None,
+            cargo: dummy.clone(),
+            target_cc: dummy.clone(),
+            host_cc: dummy.clone(),
+            target_cxx: dummy.clone(),
+            host_cxx: dummy.clone(),
+            linker: None,
+            env_wrap: dummy.clone(),
+            build_wrap: dummy.clone(),
+            target_env: dummy.clone(),
+            test_run: dummy.clone(),
+            collect: dummy.clone(),
+            ln: dummy,
+        };
+        let drv = Derivation {
+            name: StorePathName::from_str("demo-0.1.0")?,
+            outputs: BTreeMap::from([(
+                OUTPUT_OUT.clone(),
+                DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+            )]),
+            inputs: BTreeSet::from([SingleDerivedPath::Opaque(rustc.store_path.clone())]),
+            platform: PLATFORM.clone(),
+            builder: rustc.real_path.clone_bytes(),
+            args: args.into(),
+            env,
+            structured_attrs: None,
+        };
+
+        let clippy_drv = into_clippy_drv(drv, &tools, &[], None, &store_dir, None)?;
+        assert!(!clippy_drv.env.contains_key(b"RUSTC_BOOTSTRAP".as_slice()));
+        assert_eq!(
+            clippy_drv.args,
+            vec![
+                bytes::Bytes::from("--emit=metadata"),
+                bytes::Bytes::from("--crate-name=demo"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_drv_sets_prefer_local_and_disables_substitutes() -> eyre::Result<()> {
+        let store_dir = StoreDir::default();
+        let dummy_sp = StorePath::from_str("00000000000000000000000000000003-dummy")?;
+        let dummy = tools::Tool {
+            real_path: dummy_sp.to_absolute_path(&store_dir).join("bin/dummy"),
+            store_path: dummy_sp,
+        };
+        let tools = Tools {
+            rustc: dummy.clone(),
+            clippy_driver: None,
+            rustdoc: None,
+            cargo: dummy.clone(),
+            target_cc: dummy.clone(),
+            host_cc: dummy.clone(),
+            target_cxx: dummy.clone(),
+            host_cxx: dummy.clone(),
+            linker: None,
+            env_wrap: dummy.clone(),
+            build_wrap: dummy.clone(),
+            target_env: dummy.clone(),
+            test_run: dummy.clone(),
+            collect: dummy.clone(),
+            ln: dummy,
+        };
+        let drv = collect_drv(&tools, "test", &[])?;
+        assert_eq!(
+            drv.env.get(b"preferLocalBuild".as_slice()),
+            Some(&bytes::Bytes::from_static(b"1"))
+        );
+        assert_eq!(
+            drv.env.get(b"allowSubstitutes".as_slice()),
+            Some(&bytes::Bytes::from_static(b""))
+        );
         Ok(())
     }
 }
