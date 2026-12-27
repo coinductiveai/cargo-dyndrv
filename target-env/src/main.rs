@@ -70,6 +70,11 @@ fn main() {
         } else {
             (line, "")
         };
+        // rustc reports debug_assertions for its own default opt-level.
+        // Cargo sets it from the profile instead, and so does cargo-dyndrv.
+        if key == "debug_assertions" {
+            continue;
+        }
         cfg_map.entry(key).or_default().insert(value);
     }
 
