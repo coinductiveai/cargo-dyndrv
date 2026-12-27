@@ -1,3 +1,12 @@
+# Serializes the `extern` attrset (keyed by Cargo package ID) to JSON,
+# automatically collecting Nix store path references into `inputs`.
+#
+# Each entry may contain:
+# - `env`: attrset of environment variables for build scripts and rustc
+# - `path`: list of extra PATH entries
+# - `rustcFlags`: list of extra rustc arguments (e.g. `[ "-L" "native=${pkgs.libxkbcommon}/lib" ]`);
+#   linker flags (`-L`, `-l`, `-C link-arg(s)=...`) are also propagated to
+#   downstream linking units.
 {
   lib,
   runCommand,

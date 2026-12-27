@@ -21,6 +21,12 @@
   # After `--`: test binary arguments for "test", clippy-driver arguments
   # such as [ "-D" "warnings" ] for "clippy".
   cargoCommandArgs ? [ ],
+  # Optional fast linker package (e.g. `pkgs.wild` or `pkgs.mold`) or path to
+  # linker binary used for binary/dylib/proc-macro links.
+  linker ? null,
+  # Whether generated crate derivations may substitute from CA binary caches
+  # (e.g. Harmonia `/build-trace-v2/*.doi`).
+  allowSubstitutes ? true,
   outputs ? lib.optional (cargoCommand != "build") cargoCommand,
   ...
 }@args:
@@ -56,19 +62,29 @@ let
       "extern"
       "cargoCommand"
       "cargoCommandArgs"
+      "linker"
+      "allowSubstitutes"
     ])
     // {
       name = "cargo-dyndrv-${cargoCommand}";
+      preferLocalBuild = true;
 
-      env = (args.env or { }) // {
-        # The cargo of the rust platform, not nixpkgs' default, so that the
-        # graph is planned by the toolchain that builds it.
-        CARGO = lib.getExe' rustPlatform.rust.cargo "cargo";
-        EXTERN_PATH = writeExtern extern;
-        HOST_CC = lib.getExe buildPackages.stdenv.cc;
-        # NIX_BUILD_TOP seems like it would be convenient, but it is also set in dev shells
-        CARGO_DYNDRV_IN_DRV = "";
-      };
+      env =
+        (args.env or { })
+        // {
+          # The cargo of the rust platform, not nixpkgs' default, so that the
+          # graph is planned by the toolchain that builds it.
+          CARGO = lib.getExe' rustPlatform.rust.cargo "cargo";
+          EXTERN_PATH = writeExtern extern;
+          HOST_CC = lib.getExe buildPackages.stdenv.cc;
+          # NIX_BUILD_TOP seems like it would be convenient, but it is also set in dev shells
+          CARGO_DYNDRV_IN_DRV = "";
+          CARGO_DYNDRV_ALLOW_SUBSTITUTES = if allowSubstitutes then "1" else "0";
+        }
+        // lib.optionalAttrs (linker != null) {
+          CARGO_DYNDRV_LINKER =
+            if lib.isDerivation linker then lib.getExe linker else toString linker;
+        };
       nativeBuildInputs = (args.nativeBuildInputs or [ ]) ++ [
         dyndrvAsCargo
       ];

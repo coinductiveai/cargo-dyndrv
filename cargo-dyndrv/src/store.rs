@@ -37,6 +37,21 @@ pub fn is_in_derivation() -> bool {
     *VALUE.get_or_init(|| std::env::var_os("CARGO_DYNDRV_IN_DRV").is_some())
 }
 
+pub fn allow_substitutes() -> bool {
+    static VALUE: OnceLock<bool> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        allow_substitutes_from_value(
+            std::env::var("CARGO_DYNDRV_ALLOW_SUBSTITUTES")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn allow_substitutes_from_value(value: Option<&str>) -> bool {
+    matches!(value, Some("1"))
+}
+
 pub fn daemon_path() -> PathBuf {
     if let Ok(from_env) = std::env::var("NIX_REMOTE") {
         from_env
@@ -63,10 +78,14 @@ pub async fn add_package_source<T: DaemonStore>(
     let cache = guard.get_or_insert_default();
 
     let manifest_path = package.manifest_path.as_std_path();
-    let root = manifest_path
+    let raw_root = manifest_path
         .parent()
-        .ok_or_else(|| eyre::eyre!("manifest has no parent directory"))?
-        .to_path_buf();
+        .ok_or_else(|| eyre::eyre!("manifest has no parent directory"))?;
+    // Canonicalize so symlinked vendored crate directories (such as those
+    // produced by `craneLib.vendorCargoDeps`) are added as real directories
+    // rather than dangling symlinks.
+    let root = std::fs::canonicalize(raw_root)
+        .wrap_err_with(|| format!("canonicalizing package root {}", raw_root.display()))?;
     if let Some(store_path) = cache.get(&root) {
         return Ok(store_path.clone());
     }
@@ -78,14 +97,30 @@ pub async fn add_package_source<T: DaemonStore>(
     let nar_root = if is_registry {
         root.as_path()
     } else {
+        let canonical_manifest = root.join(
+            manifest_path
+                .file_name()
+                .ok_or_else(|| eyre::eyre!("manifest has no file name"))?,
+        );
         staged = tempfile::tempdir()?;
-        PackageFiles::new(manifest_path)?.stage(staged.path())?;
+        PackageFiles::new(&canonical_manifest)?.stage(staged.path())?;
         staged.path()
     };
 
     let store_path = add_dir_to_store(store, nar_root, name).await?;
     cache.insert(root, store_path.clone());
     Ok(store_path)
+}
+
+/// Encodes `dir` (resolving symlinks on `dir` itself) as a Nix NAR in a
+/// temporary file rewound to the start.
+fn encode_dir_nar(dir: &Path) -> eyre::Result<std::fs::File> {
+    let canonical = std::fs::canonicalize(dir)
+        .wrap_err_with(|| format!("canonicalizing directory {}", dir.display()))?;
+    let mut nar = tempfile::tempfile()?;
+    std::io::copy(&mut nix_nar::Encoder::new(&canonical)?, &mut nar)?;
+    nar.seek(SeekFrom::Start(0))?;
+    Ok(nar)
 }
 
 /// Adds a directory to the store as a content-addressed NAR.
@@ -96,9 +131,7 @@ pub async fn add_dir_to_store<T: DaemonStore>(
 ) -> eyre::Result<StorePath> {
     // Encode to a file and stream that to the daemon, so a large crate never
     // sits in memory whole.
-    let mut nar = tempfile::tempfile()?;
-    std::io::copy(&mut nix_nar::Encoder::new(dir)?, &mut nar)?;
-    nar.seek(SeekFrom::Start(0))?;
+    let nar = encode_dir_nar(dir)?;
     let nar = tokio::io::BufReader::new(tokio::fs::File::from_std(nar));
     Ok(store
         .add_ca_to_store(
@@ -118,10 +151,12 @@ pub async fn add_drv_to_store<T: DaemonStore>(
     mut drv: Derivation,
     drv_name: &str,
 ) -> eyre::Result<StorePath> {
-    // No binary cache holds these outputs, and asking every substituter about
-    // hundreds of them took minutes before the first build started. Nix reads
-    // any value but "1" as false.
-    drv.env.insert("allowSubstitutes".into(), "".into());
+    if !allow_substitutes() {
+        // Without a CA-capable binary cache, asking every substituter about
+        // hundreds of crate derivations took minutes before the first build
+        // started. Nix reads any value but "1" as false.
+        drv.env.insert("allowSubstitutes".into(), "".into());
+    }
     let refs = drv.inputs.iter().map(|p| p.root_path().clone()).collect();
     let buf = harmonia_store_aterm::print_derivation_aterm(store_dir, &drv.into_full());
     Ok(store
@@ -235,4 +270,45 @@ pub async fn target_env_drv<T: DaemonStore>(
     };
 
     add_drv_to_store(store, store_dir, drv, &name).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+
+    #[test]
+    fn allow_substitutes_only_enabled_for_one() {
+        assert!(!allow_substitutes_from_value(None));
+        assert!(!allow_substitutes_from_value(Some("")));
+        assert!(!allow_substitutes_from_value(Some("0")));
+        assert!(!allow_substitutes_from_value(Some("true")));
+        assert!(allow_substitutes_from_value(Some("1")));
+    }
+
+    #[test]
+    fn encode_dir_nar_dereferences_symlinked_crate_dir() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_crate = dir.path().join("real-crate");
+        std::fs::create_dir(&real_crate)?;
+        std::fs::write(real_crate.join("Cargo.toml"), "[package]\nname = \"a\"\n")?;
+
+        let symlink_crate = dir.path().join("vendored-crate");
+        std::os::unix::fs::symlink(&real_crate, &symlink_crate)?;
+
+        let mut real_bytes = Vec::new();
+        encode_dir_nar(&real_crate)?.read_to_end(&mut real_bytes)?;
+
+        let mut symlink_bytes = Vec::new();
+        encode_dir_nar(&symlink_crate)?.read_to_end(&mut symlink_bytes)?;
+
+        assert_eq!(symlink_bytes, real_bytes);
+        // Sanity check: the NAR encodes a directory containing Cargo.toml, not a symlink.
+        assert!(
+            symlink_bytes
+                .windows(b"Cargo.toml".len())
+                .any(|w| w == b"Cargo.toml")
+        );
+        Ok(())
+    }
 }

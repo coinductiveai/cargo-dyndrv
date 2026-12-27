@@ -163,7 +163,7 @@ struct UnitCache {
     pub src_path: StorePath,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 struct ExternConfig {
     #[serde(default)]
     pub inputs: Vec<String>,
@@ -171,6 +171,89 @@ struct ExternConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub path: Vec<String>,
+    #[serde(default, rename = "rustcFlags", alias = "rustc_flags")]
+    pub rustc_flags: Vec<String>,
+}
+
+/// Builds a clean, deterministic Nix derivation name `<pkg>-<ver>` independent
+/// of where the crate's source directory was unpacked.
+fn clean_drv_name(name: &str, version: &str) -> String {
+    let raw = format!("{name}-{version}");
+    let mut sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | '_' | '?' | '=') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.starts_with('.') {
+        sanitized.replace_range(0..1, "_");
+    }
+    sanitized
+}
+
+/// Extracts native linker flags (`-L`, `-l`, `-C link-arg(s)=...`) from a
+/// crate's `rustcFlags` so they can be propagated transitively to downstream
+/// linking units (just as `cargo:rustc-link-search` / `cargo:rustc-link-lib`
+/// from build scripts are).
+fn extract_link_flags(flags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "-L" | "-l" => {
+                if let Some(val) = iter.next() {
+                    out.push(flag.clone());
+                    out.push(val.clone());
+                }
+            }
+            "-C" => {
+                if let Some(val) = iter.next()
+                    && (val.starts_with("link-arg=") || val.starts_with("link-args="))
+                {
+                    out.push(flag.clone());
+                    out.push(val.clone());
+                }
+            }
+            other
+                if other.starts_with("-L")
+                    || other.starts_with("-l")
+                    || other.starts_with("-Clink-arg=")
+                    || other.starts_with("-Clink-args=") =>
+            {
+                out.push(flag.clone());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn apply_extern_env_and_inputs(
+    extern_config: &ExternConfig,
+    store_dir: &StoreDir,
+    inputs: &mut BTreeSet<SingleDerivedPath>,
+    env: &mut BTreeMap<bytes::Bytes, bytes::Bytes>,
+    path: &mut bytes::BytesMut,
+) -> eyre::Result<()> {
+    for extra_input in &extern_config.inputs {
+        let store_path = StorePath::from_store_dir_str(store_dir, extra_input)
+            .wrap_err("Invalid store path in extra")?;
+        inputs.insert(SingleDerivedPath::Opaque(store_path));
+    }
+
+    for (var, value) in &extern_config.env {
+        env.insert(var.clone().into(), value.clone().into());
+    }
+
+    for item in &extern_config.path {
+        path.extend_from_slice(b":");
+        path.extend_from_slice(item.as_bytes());
+    }
+    Ok(())
 }
 
 fn order_units(
@@ -650,7 +733,7 @@ async fn main() -> eyre::Result<()> {
             .parent()
             .ok_or_eyre("unit does not have a source path")?;
 
-        let drv_name = crate_root.file_name().ok_or_eyre("empty path")?;
+        let drv_name = clean_drv_name(&unit_meta.name, &unit_meta.version.to_string());
 
         let src_path =
             store::add_package_source(&mut store, unit_meta, &format!("{}-src", drv_name)).await?;
@@ -781,22 +864,19 @@ async fn main() -> eyre::Result<()> {
                 script.into_bytes()
             });
 
+            // Determinism for floating-CA build script outputs (cc/ar timestamps).
+            env.insert("SOURCE_DATE_EPOCH".into(), "1".into());
+            env.insert("ZERO_AR_DATE".into(), "1".into());
+
             if let Some(extern_config) = all_extern_config.get(&unit.pkg_id) {
                 eprintln!("Handling external config for {}", unit.pkg_id);
-                for extra_input in &extern_config.inputs {
-                    let store_path = StorePath::from_store_dir_str(&store_dir, extra_input)
-                        .wrap_err("Invalid store path in extra")?;
-                    inputs.insert(SingleDerivedPath::Opaque(store_path));
-                }
-
-                for (var, value) in &extern_config.env {
-                    env.insert(var.clone().into(), value.clone().into());
-                }
-
-                for item in &extern_config.path {
-                    path.extend_from_slice(b":");
-                    path.extend_from_slice(item.as_bytes());
-                }
+                apply_extern_env_and_inputs(
+                    extern_config,
+                    &store_dir,
+                    &mut inputs,
+                    &mut env,
+                    &mut path,
+                )?;
             }
 
             // What cargo's `build_work` (`src/compiler/custom_build.rs`)
@@ -951,6 +1031,15 @@ async fn main() -> eyre::Result<()> {
             )?;
             check_cfg_args(&mut args, unit_meta);
 
+            // Remap the Nix store source path to `<pkg>-<ver>` so CA outputs do
+            // not embed raw `/nix/store/...-src` paths or retain source refs.
+            let remap_prefix = format!(
+                "{}={}",
+                src_path.to_absolute_path(&store_dir).display(),
+                drv_name
+            );
+            add_long(&mut args, "remap-path-prefix", &remap_prefix);
+
             // Dependencies are not ours to lint, and a `#![deny(warnings)]` in
             // one must not fail the build when rustc grows a lint.
             if local {
@@ -1097,11 +1186,56 @@ async fn main() -> eyre::Result<()> {
 
                 inputs.insert(SingleDerivedPath::Opaque(cc.store_path.clone()));
                 add_codegen(&mut args, "linker", &cc.real_path.display());
+
+                let links_native =
+                    unit.is_executable() || matches!(crate_type, "proc-macro" | "dylib" | "cdylib");
+                let can_use_linker = unit.platform.is_some()
+                    || tools.host_cc.store_path == tools.target_cc.store_path;
+                if links_native
+                    && can_use_linker
+                    && let Some(linker) = &tools.linker
+                {
+                    inputs.insert(SingleDerivedPath::Opaque(linker.store_path.clone()));
+                    add_args(&mut args, tools::linker_args(linker)?);
+                }
             }
             // internal to rustc, but required
             if crate_type == "proc-macro" {
                 args.push_back("--extern".into());
                 args.push_back("proc_macro".into());
+            }
+
+            if let Some(extern_config) = all_extern_config.get(&unit.pkg_id) {
+                apply_extern_env_and_inputs(
+                    extern_config,
+                    &store_dir,
+                    &mut inputs,
+                    &mut env,
+                    &mut path,
+                )?;
+                add_args(&mut args, extern_config.rustc_flags.iter().cloned());
+            }
+
+            if needs_rlib {
+                let mut seen_extern_pkgs = HashSet::new();
+                for transitive_dep in &transitive_deps[&unit_idx] {
+                    let dep_pkg_id = &unit_graph.units[*transitive_dep].pkg_id;
+                    if !seen_extern_pkgs.insert(dep_pkg_id) {
+                        continue;
+                    }
+                    if let Some(dep_extern) = all_extern_config.get(dep_pkg_id) {
+                        let link_flags = extract_link_flags(&dep_extern.rustc_flags);
+                        if !link_flags.is_empty() {
+                            for extra_input in &dep_extern.inputs {
+                                let store_path =
+                                    StorePath::from_store_dir_str(&store_dir, extra_input)
+                                        .wrap_err("Invalid store path in extra")?;
+                                inputs.insert(SingleDerivedPath::Opaque(store_path));
+                            }
+                            add_args(&mut args, link_flags);
+                        }
+                    }
+                }
             }
 
             // RUSTFLAGS and configuration come last, as cargo appends them.
@@ -1111,7 +1245,7 @@ async fn main() -> eyre::Result<()> {
             let builder = args.pop_front().ok_or_eyre("empty rustc command line")?;
             (
                 Derivation {
-                    name: StorePathName::from_str(drv_name).wrap_err("invalid derivation name")?,
+                    name: StorePathName::from_str(&drv_name).wrap_err("invalid derivation name")?,
                     outputs: BTreeMap::from([(
                         OUTPUT_OUT.clone(),
                         DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(
@@ -1133,10 +1267,10 @@ async fn main() -> eyre::Result<()> {
         };
 
         if matches!(action, Action::Clippy { .. }) {
-            compile_drvs.insert(unit_idx, (drv.clone(), drv_name.to_owned()));
+            compile_drvs.insert(unit_idx, (drv.clone(), drv_name.clone()));
         }
         unit_envs.insert(unit_idx, drv.env.clone());
-        let drv_path = store::add_drv_to_store(&mut store, &store_dir, drv, drv_name).await?;
+        let drv_path = store::add_drv_to_store(&mut store, &store_dir, drv, &drv_name).await?;
         drv_cache[unit_idx] = Some(UnitCache {
             drv_path,
             meta,
@@ -1279,5 +1413,69 @@ mod tests {
         );
         assert!(Action::parse(&strings(&["doc"])).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn clean_drv_name_uses_pkg_ver_and_sanitizes() {
+        assert_eq!(clean_drv_name("serde", "1.0.229"), "serde-1.0.229");
+        assert_eq!(
+            clean_drv_name("my_crate", "0.1.0-alpha.1+build.2"),
+            "my_crate-0.1.0-alpha.1+build.2"
+        );
+        assert_eq!(clean_drv_name(".weird", "1.0.0"), "_weird-1.0.0");
+        assert_eq!(clean_drv_name("bad/name:1", "0.2.0"), "bad-name-1-0.2.0");
+    }
+
+    #[test]
+    fn extern_config_deserializes_rustc_flags() -> eyre::Result<()> {
+        let json = r#"{
+            "inputs": ["/nix/store/00000000000000000000000000000000-mesa-24.0"],
+            "rustcFlags": ["-L", "native=/nix/store/00000000000000000000000000000000-mesa-24.0/lib"]
+        }"#;
+        let cfg: ExternConfig = serde_json::from_str(json)?;
+        assert_eq!(cfg.inputs.len(), 1);
+        assert_eq!(
+            cfg.rustc_flags,
+            [
+                "-L",
+                "native=/nix/store/00000000000000000000000000000000-mesa-24.0/lib"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_link_flags_filters_to_linker_flags() {
+        let flags = strings(&[
+            "-L",
+            "native=/nix/store/aaa/lib",
+            "--cfg",
+            "custom",
+            "-Lnative=/nix/store/bbb/lib",
+            "-l",
+            "xkbcommon",
+            "-lgbm",
+            "-C",
+            "link-arg=-Wl,-rpath,/foo",
+            "-C",
+            "opt-level=3",
+            "-Clink-args=-Wl,--as-needed",
+            "-A",
+            "warnings",
+        ]);
+        assert_eq!(
+            extract_link_flags(&flags),
+            [
+                "-L",
+                "native=/nix/store/aaa/lib",
+                "-Lnative=/nix/store/bbb/lib",
+                "-l",
+                "xkbcommon",
+                "-lgbm",
+                "-C",
+                "link-arg=-Wl,-rpath,/foo",
+                "-Clink-args=-Wl,--as-needed",
+            ]
+        );
     }
 }

@@ -69,12 +69,43 @@ pub struct Tools {
     pub host_cc: Tool,
     pub target_cxx: Tool,
     pub host_cxx: Tool,
+    /// Optional fast linker (e.g. `wild` or `mold`) from `CARGO_DYNDRV_LINKER`.
+    pub linker: Option<Tool>,
     pub env_wrap: Tool,
     pub build_wrap: Tool,
     pub target_env: Tool,
     pub test_run: Tool,
     pub collect: Tool,
     pub ln: Tool,
+}
+
+/// Returns the rustc arguments to instruct `cc` (gcc or clang) to invoke `linker`.
+///
+/// Uses `-B<bin_dir>` and `-fuse-ld=<name>`, which works with both GCC and Clang.
+pub fn linker_args(linker: &Tool) -> eyre::Result<Vec<String>> {
+    let bin_dir = linker.real_path.parent().ok_or_else(|| {
+        eyre::eyre!(
+            "linker path {} has no parent directory",
+            linker.real_path.display()
+        )
+    })?;
+    let file_name = linker
+        .real_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "linker path {} has no valid UTF-8 file name",
+                linker.real_path.display()
+            )
+        })?;
+    let ld_name = file_name.strip_prefix("ld.").unwrap_or(file_name);
+    Ok(vec![
+        "-C".to_owned(),
+        format!("link-arg=-B{}", bin_dir.display()),
+        "-C".to_owned(),
+        format!("link-arg=-fuse-ld={ld_name}"),
+    ])
 }
 
 impl Tools {
@@ -85,6 +116,13 @@ impl Tools {
         let cxx = Tool::find(store_dir, "cxx", None)?;
         // This is really CC_FOR_BUILD, but this is what Rust calls it
         let host_cxx = Tool::find(store_dir, "host-cxx", None).unwrap_or_else(|_| cc.clone());
+
+        let linker = match std::env::var_os("CARGO_DYNDRV_LINKER") {
+            Some(val) if !val.is_empty() => {
+                Some(Tool::find(store_dir, "cargo-dyndrv-linker", None)?)
+            }
+            _ => None,
+        };
 
         let rustc = Tool::find(store_dir, "rustc", None)?;
         // Next to rustc, so that a clippy-driver elsewhere on PATH, built by
@@ -108,6 +146,7 @@ impl Tools {
             host_cc,
             target_cxx: cxx,
             host_cxx,
+            linker,
             env_wrap: Tool::find(store_dir, "env-wrap", option_env!("ENV_WRAP"))?,
             build_wrap: Tool::find(store_dir, "build-wrap", option_env!("BUILD_WRAP"))?,
             target_env: Tool::find(store_dir, "target-env", option_env!("TARGET_ENV"))?,
@@ -119,5 +158,48 @@ impl Tools {
 
     pub fn base_environment(&self) -> BTreeMap<Bytes, Bytes> {
         BTreeMap::from([("RUSTC".into(), self.rustc.real_path.clone_bytes())])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn linker_args_handles_wild_mold_and_ld_prefix() -> eyre::Result<()> {
+        let store_path = StorePath::from_str("00000000000000000000000000000000-wild-0.11.0")?;
+        let wild = Tool {
+            store_path: store_path.clone(),
+            real_path: PathBuf::from(
+                "/nix/store/00000000000000000000000000000000-wild-0.11.0/bin/wild",
+            ),
+        };
+        assert_eq!(
+            linker_args(&wild)?,
+            [
+                "-C",
+                "link-arg=-B/nix/store/00000000000000000000000000000000-wild-0.11.0/bin",
+                "-C",
+                "link-arg=-fuse-ld=wild",
+            ]
+        );
+
+        let ld_mold = Tool {
+            store_path,
+            real_path: PathBuf::from(
+                "/nix/store/00000000000000000000000000000000-mold-3.0.0/bin/ld.mold",
+            ),
+        };
+        assert_eq!(
+            linker_args(&ld_mold)?,
+            [
+                "-C",
+                "link-arg=-B/nix/store/00000000000000000000000000000000-mold-3.0.0/bin",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+            ]
+        );
+        Ok(())
     }
 }
