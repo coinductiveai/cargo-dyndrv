@@ -54,6 +54,9 @@
   pipelineRmeta ? false,
   # Optional parallel rustc frontend thread count (`-Z threads=<N>`).
   rustcThreads ? null,
+  # Optional rustc codegen backend (e.g. `"cranelift"` -> `-Z codegen-backend=cranelift`
+  # for non-proc-macro, non-build-script crates).
+  codegenBackend ? null,
   outputs ? lib.optional (cargoCommand != "build") cargoCommand,
   ...
 }@args:
@@ -124,6 +127,7 @@ let
       "preferLocalWorkspace"
       "pipelineRmeta"
       "rustcThreads"
+      "codegenBackend"
     ])
     // {
       name = "cargo-dyndrv-${cargoCommand}";
@@ -155,6 +159,9 @@ let
         }
         // lib.optionalAttrs (rustcThreads != null) {
           CARGO_DYNDRV_RUSTC_THREADS = toString rustcThreads;
+        }
+        // lib.optionalAttrs (codegenBackend != null) {
+          CARGO_DYNDRV_CODEGEN_BACKEND = toString codegenBackend;
         }
         // lib.optionalAttrs (linker != null) {
           CARGO_DYNDRV_LINKER =

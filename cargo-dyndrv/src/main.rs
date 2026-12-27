@@ -607,6 +607,42 @@ fn apply_rustc_threads(
     }
 }
 
+fn parse_codegen_backend(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether a unit should use the optional `CARGO_DYNDRV_CODEGEN_BACKEND`
+/// (e.g. `cranelift`). Proc-macros and build scripts stay on the default LLVM
+/// backend for stability, and an explicit profile-level `codegen-backend` is
+/// left untouched.
+fn should_use_codegen_backend(unit: &Unit, crate_types: &[&str]) -> bool {
+    unit.mode != CompileMode::RunCustomBuild
+        && !unit.target.for_host()
+        && !crate_types.contains(&"proc-macro")
+        && unit.profile.codegen_backend.is_none()
+}
+
+fn apply_codegen_backend(
+    args: &mut VecDeque<bytes::Bytes>,
+    env: &mut BTreeMap<bytes::Bytes, bytes::Bytes>,
+    unit: &Unit,
+    crate_types: &[&str],
+    codegen_backend: Option<&str>,
+) {
+    if let Some(backend) = codegen_backend
+        && should_use_codegen_backend(unit, crate_types)
+    {
+        add_args(
+            args,
+            ["-Z".to_owned(), format!("codegen-backend={backend}")],
+        );
+        env.insert("RUSTC_BOOTSTRAP".into(), "1".into());
+    }
+}
+
 /// Turns a rustc derivation into one that runs clippy over the same crate:
 /// clippy-driver takes rustc's arguments, emits only metadata, and adds the
 /// clippy arguments.
@@ -639,16 +675,17 @@ fn into_clippy_drv(
         if arg.starts_with(b"--emit=") {
             args.push("--emit=metadata".into());
         } else if arg.as_ref() == b"-Z" {
-            // Strip internal `-Z threads=<N>` since clippy strips internal `RUSTC_BOOTSTRAP`.
+            // Strip internal `-Z threads=<N>` and `-Z codegen-backend=<B>`
+            // since clippy only emits metadata and strips internal `RUSTC_BOOTSTRAP`.
             if let Some(next) = iter.next() {
-                if !next.starts_with(b"threads=") {
+                if !next.starts_with(b"threads=") && !next.starts_with(b"codegen-backend=") {
                     args.push(arg);
                     args.push(next);
                 }
             } else {
                 args.push(arg);
             }
-        } else if arg.starts_with(b"-Zthreads=") {
+        } else if arg.starts_with(b"-Zthreads=") || arg.starts_with(b"-Zcodegen-backend=") {
             continue;
         } else {
             args.push(arg);
@@ -799,31 +836,43 @@ async fn main() -> eyre::Result<()> {
     let sys_args: Vec<_> = std::env::args().collect();
     let (action, cargo_args) = Action::parse(&sys_args[1..])?;
 
-    // Shelling out to `cargo` since the cargo crate does not provide what we need
-    let unit_graph = UnitGraph::discover(&tools.cargo.real_path, &cargo_args)?;
+    // Run cargo `--unit-graph`, `cargo metadata`, and rustflags discovery
+    // concurrently so we don't pay multiple sequential Cargo startups.
+    let (unit_graph, metadata, rustflags) = std::thread::scope(
+        |scope| -> eyre::Result<(UnitGraph, cargo_metadata::Metadata, RustFlags)> {
+            let cargo_path = &tools.cargo.real_path;
+            let rustc_path = &tools.rustc.real_path;
 
-    let cross_target = flag_value(&cargo_args, "--target").map(str::to_owned);
-    let target_triple = match &cross_target {
-        Some(target) => target.clone(),
-        None => host_triple(&tools.rustc.real_path)?,
-    };
-    let rustflags = RustFlags::discover(
-        &tools.cargo.real_path,
-        &target_triple,
-        cross_target.is_some(),
+            let unit_graph_handle = scope.spawn(|| UnitGraph::discover(cargo_path, &cargo_args));
+            let metadata_handle = scope.spawn(|| {
+                let mut command = MetadataCommand::new();
+                command.cargo_path(cargo_path.clone());
+                if let Some(path) = flag_value(&cargo_args, "--manifest-path") {
+                    command.manifest_path(path);
+                }
+                command.exec().wrap_err("running cargo metadata")
+            });
+            let rustflags_handle = scope.spawn(|| -> eyre::Result<RustFlags> {
+                let cross_target = flag_value(&cargo_args, "--target");
+                let target_triple = match cross_target {
+                    Some(target) => target.to_owned(),
+                    None => host_triple(rustc_path)?,
+                };
+                RustFlags::discover(cargo_path, &target_triple, cross_target.is_some())
+            });
+
+            let unit_graph = unit_graph_handle
+                .join()
+                .map_err(|_| eyre::eyre!("unit-graph discovery thread panicked"))??;
+            let metadata = metadata_handle
+                .join()
+                .map_err(|_| eyre::eyre!("cargo metadata thread panicked"))??;
+            let rustflags = rustflags_handle
+                .join()
+                .map_err(|_| eyre::eyre!("rustflags discovery thread panicked"))??;
+            Ok((unit_graph, metadata, rustflags))
+        },
     )?;
-
-    // The unit graph doesn't give us everything we want,
-    // but the remainder can come from the packages in `cargo metadata`
-    // The package ids match the unit graph, so we can index on them
-    let metadata = {
-        let mut command = MetadataCommand::new();
-        command.cargo_path(tools.cargo.real_path.clone());
-        if let Some(path) = flag_value(&cargo_args, "--manifest-path") {
-            command.manifest_path(path);
-        }
-        command.exec()?
-    };
     let workspace_members: HashSet<String> = metadata
         .workspace_members
         .iter()
@@ -850,7 +899,25 @@ async fn main() -> eyre::Result<()> {
     let pipeline_rmeta = std::env::var("CARGO_DYNDRV_PIPELINE_RMETA").as_deref() == Ok("1");
     let rustc_threads =
         parse_rustc_threads(std::env::var("CARGO_DYNDRV_RUSTC_THREADS").ok().as_deref())?;
+    let codegen_backend = parse_codegen_backend(
+        std::env::var("CARGO_DYNDRV_CODEGEN_BACKEND")
+            .ok()
+            .as_deref(),
+    );
     let base_env = tools.base_environment();
+
+    // Pre-stage and NAR-encode non-store package sources in parallel across
+    // CPU cores while streaming completed NARs into the Nix daemon.
+    let package_sources = store::add_package_sources(
+        &mut store,
+        &store_dir,
+        ordered_units.iter().map(|&unit_idx| {
+            let unit_meta = &package_metadata[&unit_graph.units[unit_idx].pkg_id];
+            let drv_name = clean_drv_name(&unit_meta.name, &unit_meta.version.to_string());
+            (unit_meta, format!("{drv_name}-src"))
+        }),
+    )
+    .await?;
 
     let mut manifests: HashMap<PathBuf, Manifest> = HashMap::new();
     let mut drv_cache: Vec<Option<UnitCache>> = vec![None; unit_graph.units.len()];
@@ -875,13 +942,10 @@ async fn main() -> eyre::Result<()> {
 
         let drv_name = clean_drv_name(&unit_meta.name, &unit_meta.version.to_string());
 
-        let src_path = store::add_package_source(
-            &mut store,
-            &store_dir,
-            unit_meta,
-            &format!("{}-src", drv_name),
-        )
-        .await?;
+        let src_path = package_sources
+            .get(&unit.pkg_id)
+            .ok_or_eyre("missing pre-staged package source")?
+            .clone();
 
         let mut path: bytes::BytesMut = tools.rustc.path_entry().into();
 
@@ -1406,6 +1470,16 @@ async fn main() -> eyre::Result<()> {
 
             // Parallel rustc frontend (`-Z threads=<N>`) when requested.
             apply_rustc_threads(&mut args, &mut env, rustc_threads);
+
+            // Optional codegen backend (`-Z codegen-backend=<backend>`) for
+            // non-proc-macro, non-build-script crates.
+            apply_codegen_backend(
+                &mut args,
+                &mut env,
+                unit,
+                &crate_types,
+                codegen_backend.as_deref(),
+            );
 
             // Both pipelined `rmeta` (`-Z no-codegen`) and `rlib` derivations
             // set `RUSTC_BOOTSTRAP=1` so rustc produces identical crate SVHs.
@@ -2029,6 +2103,151 @@ mod tests {
             vec![
                 bytes::Bytes::from("--emit=metadata"),
                 bytes::Bytes::from("--crate-name=demo"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codegen_backend_applies_to_regular_crates_and_skips_host_targets_and_clippy()
+    -> eyre::Result<()> {
+        assert_eq!(parse_codegen_backend(None), None);
+        assert_eq!(parse_codegen_backend(Some("")), None);
+        assert_eq!(parse_codegen_backend(Some("  ")), None);
+        assert_eq!(
+            parse_codegen_backend(Some(" cranelift ")),
+            Some("cranelift".to_owned())
+        );
+
+        let lib = make_unit(&["lib"], &["lib"], "foo", CompileMode::Build);
+        let bin = make_unit(&["bin"], &["bin"], "app", CompileMode::Build);
+        let test = make_unit(&["test"], &["bin"], "it", CompileMode::Test);
+        let proc_macro = make_unit(&["proc-macro"], &["proc-macro"], "pm", CompileMode::Build);
+        let build_script = make_unit(
+            &["custom-build"],
+            &["bin"],
+            "build-script-build",
+            CompileMode::Build,
+        );
+        let mut with_profile_backend = make_unit(&["lib"], &["lib"], "bar", CompileMode::Build);
+        with_profile_backend.profile.codegen_backend = Some("llvm".to_owned());
+
+        assert!(should_use_codegen_backend(&lib, &lib.crate_types()));
+        assert!(should_use_codegen_backend(&bin, &bin.crate_types()));
+        assert!(should_use_codegen_backend(&test, &test.crate_types()));
+        assert!(!should_use_codegen_backend(
+            &proc_macro,
+            &proc_macro.crate_types()
+        ));
+        assert!(!should_use_codegen_backend(
+            &build_script,
+            &build_script.crate_types()
+        ));
+        assert!(!should_use_codegen_backend(
+            &with_profile_backend,
+            &with_profile_backend.crate_types()
+        ));
+
+        // Proc-macros and build scripts must NOT get `-Z codegen-backend` or `RUSTC_BOOTSTRAP`.
+        let mut pm_args = VecDeque::from([bytes::Bytes::from("--crate-name=pm")]);
+        let mut pm_env = BTreeMap::new();
+        apply_codegen_backend(
+            &mut pm_args,
+            &mut pm_env,
+            &proc_macro,
+            &proc_macro.crate_types(),
+            Some("cranelift"),
+        );
+        assert_eq!(
+            pm_args,
+            VecDeque::from([bytes::Bytes::from("--crate-name=pm")])
+        );
+        assert!(!pm_env.contains_key(b"RUSTC_BOOTSTRAP".as_slice()));
+
+        // Regular library gets `-Z codegen-backend=cranelift` and `RUSTC_BOOTSTRAP=1`.
+        let mut args = VecDeque::from([
+            bytes::Bytes::from("--emit=metadata,link"),
+            bytes::Bytes::from("--crate-name=foo"),
+            bytes::Bytes::from("-Zcodegen-backend=cranelift"),
+        ]);
+        let mut env = BTreeMap::new();
+        apply_codegen_backend(
+            &mut args,
+            &mut env,
+            &lib,
+            &lib.crate_types(),
+            Some("cranelift"),
+        );
+        assert_eq!(
+            args,
+            VecDeque::from([
+                bytes::Bytes::from("--emit=metadata,link"),
+                bytes::Bytes::from("--crate-name=foo"),
+                bytes::Bytes::from("-Zcodegen-backend=cranelift"),
+                bytes::Bytes::from("-Z"),
+                bytes::Bytes::from("codegen-backend=cranelift"),
+            ])
+        );
+        assert_eq!(
+            env.get(b"RUSTC_BOOTSTRAP".as_slice()),
+            Some(&bytes::Bytes::from_static(b"1"))
+        );
+
+        // `into_clippy_drv` strips both `-Z codegen-backend=...` and `-Zcodegen-backend=...`
+        // as well as internal `RUSTC_BOOTSTRAP`.
+        let store_dir = StoreDir::default();
+        let make_tool = |sp: &str, rel: &str| -> eyre::Result<tools::Tool> {
+            let store_path = StorePath::from_str(sp)?;
+            let real_path = store_path.to_absolute_path(&store_dir).join(rel);
+            Ok(tools::Tool {
+                store_path,
+                real_path,
+            })
+        };
+        let rustc = make_tool("00000000000000000000000000000001-rustc-1.97.1", "bin/rustc")?;
+        let clippy = make_tool(
+            "00000000000000000000000000000002-clippy-1.97.1",
+            "bin/clippy-driver",
+        )?;
+        let dummy = make_tool("00000000000000000000000000000003-dummy", "bin/dummy")?;
+        let tools = Tools {
+            rustc: rustc.clone(),
+            clippy_driver: Some(clippy),
+            rustdoc: None,
+            cargo: dummy.clone(),
+            target_cc: dummy.clone(),
+            host_cc: dummy.clone(),
+            target_cxx: dummy.clone(),
+            host_cxx: dummy.clone(),
+            linker: None,
+            env_wrap: dummy.clone(),
+            build_wrap: dummy.clone(),
+            target_env: dummy.clone(),
+            test_run: dummy.clone(),
+            collect: dummy.clone(),
+            ln: dummy,
+        };
+        let drv = Derivation {
+            name: StorePathName::from_str("foo-0.1.0")?,
+            outputs: BTreeMap::from([(
+                OUTPUT_OUT.clone(),
+                DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+            )]),
+            inputs: BTreeSet::from([SingleDerivedPath::Opaque(rustc.store_path.clone())]),
+            platform: PLATFORM.clone(),
+            builder: rustc.real_path.clone_bytes(),
+            args: args.into(),
+            env,
+            structured_attrs: None,
+        };
+
+        let clippy_drv = into_clippy_drv(drv, &tools, &[], None, &store_dir, None)?;
+        assert!(!clippy_drv.env.contains_key(b"RUSTC_BOOTSTRAP".as_slice()));
+        assert_eq!(
+            clippy_drv.args,
+            vec![
+                bytes::Bytes::from("--emit=metadata"),
+                bytes::Bytes::from("--crate-name=foo"),
             ]
         );
         Ok(())

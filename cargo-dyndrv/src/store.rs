@@ -1,9 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsString,
     io::{Seek as _, SeekFrom},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, LazyLock, OnceLock},
+    sync::{
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use cargo_metadata::camino::{Utf8Path, Utf8PathBuf};
@@ -143,59 +148,214 @@ fn existing_store_path(store_dir: &StoreDir, root: &Path) -> Option<StorePath> {
     store_dir.parse(root.to_str()?).ok()
 }
 
-/// Adds the source of `package` to the store, once per package root.
-///
-/// A package whose canonical root is already a direct child of `store_dir` is
-/// reused directly without NAR encoding or daemon RPC. A registry package is
-/// already packaged, so its directory goes in as is. Any other package goes in
-/// as the files cargo would build it from.
-pub async fn add_package_source<T: DaemonStore>(
-    store: &mut T,
+#[derive(Debug)]
+struct PendingPackageSource {
+    root: PathBuf,
+    manifest_name: OsString,
+    is_registry: bool,
+    name: String,
+}
+
+#[derive(Debug)]
+struct PreparedPackageNar {
+    root: PathBuf,
+    name: String,
+    nar: std::fs::File,
+}
+
+#[derive(Debug)]
+struct PartitionedPackageSources {
+    /// Mapping from `pkg_id` to canonical package root.
+    pkg_roots: HashMap<String, PathBuf>,
+    /// Package roots already present as direct children of `store_dir`.
+    resolved: HashMap<PathBuf, StorePath>,
+    /// Package roots that need staging and NAR encoding.
+    pending: Vec<PendingPackageSource>,
+}
+
+/// Deduplicates `packages` by canonical package root and splits them into
+/// already-in-store roots and pending roots that need staging + NAR encoding.
+fn partition_package_sources<'a, I>(
     store_dir: &StoreDir,
-    package: &cargo_metadata::Package,
-    name: &str,
-) -> eyre::Result<StorePath> {
-    static CACHE_MUTEX: Mutex<Option<HashMap<PathBuf, StorePath>>> = Mutex::const_new(None);
-    let mut guard = CACHE_MUTEX.lock().await;
-    let cache = guard.get_or_insert_default();
+    packages: I,
+) -> eyre::Result<PartitionedPackageSources>
+where
+    I: IntoIterator<Item = (&'a cargo_metadata::Package, String)>,
+{
+    let mut pkg_roots: HashMap<String, PathBuf> = HashMap::new();
+    let mut resolved: HashMap<PathBuf, StorePath> = HashMap::new();
+    let mut pending: Vec<PendingPackageSource> = Vec::new();
+    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
 
-    let manifest_path = package.manifest_path.as_std_path();
-    let raw_root = manifest_path
-        .parent()
-        .ok_or_else(|| eyre::eyre!("manifest has no parent directory"))?;
-    // Canonicalize so symlinked vendored crate directories (such as those
-    // produced by `craneLib.vendorCargoDeps`) are added as real directories
-    // rather than dangling symlinks.
-    let root = std::fs::canonicalize(raw_root)
-        .wrap_err_with(|| format!("canonicalizing package root {}", raw_root.display()))?;
-    if let Some(store_path) = cache.get(&root) {
-        return Ok(store_path.clone());
-    }
-    if let Some(store_path) = existing_store_path(store_dir, &root) {
-        cache.insert(root, store_path.clone());
-        return Ok(store_path);
+    for (package, name) in packages {
+        if pkg_roots.contains_key(&package.id.repr) {
+            continue;
+        }
+        let manifest_path = package.manifest_path.as_std_path();
+        let raw_root = manifest_path
+            .parent()
+            .ok_or_else(|| eyre::eyre!("manifest has no parent directory"))?;
+        // Canonicalize so symlinked vendored crate directories (such as those
+        // produced by `craneLib.vendorCargoDeps`) are added as real directories
+        // rather than dangling symlinks.
+        let root = std::fs::canonicalize(raw_root)
+            .wrap_err_with(|| format!("canonicalizing package root {}", raw_root.display()))?;
+        pkg_roots.insert(package.id.repr.clone(), root.clone());
+
+        if !seen_roots.insert(root.clone()) {
+            continue;
+        }
+
+        if let Some(store_path) = existing_store_path(store_dir, &root) {
+            resolved.insert(root, store_path);
+            continue;
+        }
+
+        let is_registry = package.source.as_ref().is_some_and(|source| {
+            source.repr.starts_with("registry+") || source.repr.starts_with("sparse+")
+        });
+        let manifest_name = manifest_path
+            .file_name()
+            .ok_or_else(|| eyre::eyre!("manifest has no file name"))?
+            .to_os_string();
+
+        pending.push(PendingPackageSource {
+            root,
+            manifest_name,
+            is_registry,
+            name,
+        });
     }
 
-    let is_registry = package.source.as_ref().is_some_and(|source| {
-        source.repr.starts_with("registry+") || source.repr.starts_with("sparse+")
-    });
+    Ok(PartitionedPackageSources {
+        pkg_roots,
+        resolved,
+        pending,
+    })
+}
+
+fn prepare_package_nar(pending: &PendingPackageSource) -> eyre::Result<PreparedPackageNar> {
     let staged;
-    let nar_root = if is_registry {
-        root.as_path()
+    let nar_root = if pending.is_registry {
+        pending.root.as_path()
     } else {
-        let canonical_manifest = root.join(
-            manifest_path
-                .file_name()
-                .ok_or_else(|| eyre::eyre!("manifest has no file name"))?,
-        );
+        let canonical_manifest = pending.root.join(&pending.manifest_name);
         staged = tempfile::tempdir()?;
         PackageFiles::new(&canonical_manifest)?.stage(staged.path())?;
         staged.path()
     };
+    let nar = encode_dir_nar(nar_root)?;
+    Ok(PreparedPackageNar {
+        root: pending.root.clone(),
+        name: pending.name.clone(),
+        nar,
+    })
+}
 
-    let store_path = add_dir_to_store(store, nar_root, name).await?;
-    cache.insert(root, store_path.clone());
-    Ok(store_path)
+/// Adds the sources of all `packages` to the Nix store, deduplicated by
+/// canonical package root and returning a map from `pkg_id` to `StorePath`.
+///
+/// A package whose canonical root is already a direct child of `store_dir` is
+/// reused directly without NAR encoding or daemon RPC. Remaining packages are
+/// staged and NAR-encoded in parallel across CPU cores while completed NARs
+/// are streamed into the Nix daemon.
+pub async fn add_package_sources<'a, T, I>(
+    store: &mut T,
+    store_dir: &StoreDir,
+    packages: I,
+) -> eyre::Result<HashMap<String, StorePath>>
+where
+    T: DaemonStore,
+    I: IntoIterator<Item = (&'a cargo_metadata::Package, String)>,
+{
+    let PartitionedPackageSources {
+        pkg_roots,
+        mut resolved,
+        pending,
+    } = partition_package_sources(store_dir, packages)?;
+
+    if pending.len() == 1 {
+        let prepared = prepare_package_nar(&pending[0])?;
+        let store_path = add_nar_to_store(store, prepared.nar, &prepared.name).await?;
+        resolved.insert(prepared.root, store_path);
+    } else if pending.len() > 1 {
+        let worker_count = std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(4)
+            .min(pending.len());
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<eyre::Result<PreparedPackageNar>>(worker_count * 2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_workers = Arc::clone(&cancel);
+
+        let producer = std::thread::spawn(move || {
+            let next_idx = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let tx = tx.clone();
+                    let cancel = &cancel_workers;
+                    let pending = &pending;
+                    let next_idx = &next_idx;
+                    scope.spawn(move || {
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= pending.len() {
+                                break;
+                            }
+                            let res = prepare_package_nar(&pending[idx]);
+                            let is_err = res.is_err();
+                            if is_err {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                            if tx.blocking_send(res).is_err() || is_err {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        let mut stream_err: Option<eyre::Report> = None;
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(prepared) => match add_nar_to_store(store, prepared.nar, &prepared.name).await {
+                    Ok(store_path) => {
+                        resolved.insert(prepared.root, store_path);
+                    }
+                    Err(err) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        stream_err = Some(err);
+                        break;
+                    }
+                },
+                Err(err) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    stream_err = Some(err);
+                    break;
+                }
+            }
+        }
+        drop(rx);
+        let join_res = producer.join();
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        join_res.map_err(|_| eyre::eyre!("package source staging thread panicked"))?;
+    }
+
+    let mut by_pkg_id = HashMap::with_capacity(pkg_roots.len());
+    for (pkg_id, root) in pkg_roots {
+        let store_path = resolved
+            .get(&root)
+            .ok_or_else(|| eyre::eyre!("missing store path for package root {}", root.display()))?
+            .clone();
+        by_pkg_id.insert(pkg_id, store_path);
+    }
+    Ok(by_pkg_id)
 }
 
 /// Returns whether an entry should be excluded when archiving crate sources.
@@ -252,15 +412,11 @@ fn encode_dir_nar(dir: &Path) -> eyre::Result<std::fs::File> {
     Ok(nar)
 }
 
-/// Adds a directory to the store as a content-addressed NAR.
-pub async fn add_dir_to_store<T: DaemonStore>(
+async fn add_nar_to_store<T: DaemonStore>(
     store: &mut T,
-    dir: &Path,
+    nar: std::fs::File,
     name: &str,
 ) -> eyre::Result<StorePath> {
-    // Encode to a file and stream that to the daemon, so a large crate never
-    // sits in memory whole.
-    let nar = encode_dir_nar(dir)?;
     let nar = tokio::io::BufReader::new(tokio::fs::File::from_std(nar));
     Ok(store
         .add_ca_to_store(
@@ -272,6 +428,18 @@ pub async fn add_dir_to_store<T: DaemonStore>(
         )
         .await?
         .path)
+}
+
+/// Adds a directory to the store as a content-addressed NAR.
+pub async fn add_dir_to_store<T: DaemonStore>(
+    store: &mut T,
+    dir: &Path,
+    name: &str,
+) -> eyre::Result<StorePath> {
+    // Encode to a file and stream that to the daemon, so a large crate never
+    // sits in memory whole.
+    let nar = encode_dir_nar(dir)?;
+    add_nar_to_store(store, nar, name).await
 }
 
 pub async fn add_drv_to_store<T: DaemonStore>(
@@ -641,5 +809,65 @@ mod tests {
             env.get(b"RUSTC_BOOTSTRAP".as_slice()),
             Some(&bytes::Bytes::from_static(b"1"))
         );
+    }
+
+    #[test]
+    fn prepare_package_nar_stages_local_and_registry_crates() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local_root = dir.path().join("local-crate");
+        std::fs::create_dir_all(local_root.join("src"))?;
+        std::fs::write(
+            local_root.join("Cargo.toml"),
+            "[package]\nname = \"local\"\nversion = \"0.1.0\"\n",
+        )?;
+        std::fs::write(local_root.join("src/lib.rs"), "pub fn hi() {}\n")?;
+        std::fs::create_dir_all(local_root.join("target/debug"))?;
+        std::fs::write(local_root.join("target/debug/junk"), "ignore me")?;
+
+        let reg_root = dir.path().join("reg-crate");
+        std::fs::create_dir_all(reg_root.join("src"))?;
+        std::fs::write(
+            reg_root.join("Cargo.toml"),
+            "[package]\nname = \"reg\"\nversion = \"0.2.0\"\n",
+        )?;
+        std::fs::write(reg_root.join("src/lib.rs"), "pub fn reg() {}\n")?;
+
+        let pending = [
+            PendingPackageSource {
+                root: std::fs::canonicalize(&local_root)?,
+                manifest_name: OsString::from("Cargo.toml"),
+                is_registry: false,
+                name: "local-0.1.0-src".to_owned(),
+            },
+            PendingPackageSource {
+                root: std::fs::canonicalize(&reg_root)?,
+                manifest_name: OsString::from("Cargo.toml"),
+                is_registry: true,
+                name: "reg-0.2.0-src".to_owned(),
+            },
+        ];
+
+        let prepared: Vec<PreparedPackageNar> = std::thread::scope(|scope| {
+            let handles: Vec<_> = pending
+                .iter()
+                .map(|item| scope.spawn(|| prepare_package_nar(item)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("worker thread panicked"))
+                .collect::<eyre::Result<Vec<_>>>()
+        })?;
+
+        assert_eq!(prepared.len(), 2);
+        for item in prepared {
+            let decoder = nix_nar::Decoder::new(item.nar)?;
+            let mut paths: Vec<String> = decoder
+                .entries()?
+                .filter_map(|e| e.ok().and_then(|e| e.path).map(|p| p.into_string()))
+                .collect();
+            paths.sort();
+            assert_eq!(paths, ["Cargo.toml", "src", "src/lib.rs"]);
+        }
+        Ok(())
     }
 }

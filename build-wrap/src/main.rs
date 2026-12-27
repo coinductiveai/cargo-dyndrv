@@ -105,6 +105,8 @@ impl DirectiveFiles {
                     push_arg(&mut self.link_bins, "-C", &format!("link-arg={}", value))?
                 }
                 "rustc-link-arg-bin" => {
+                    // Keep nested `if`s for Nix `buildRustCrate` compatibility (no Rust 2024 let-chains).
+                    #[allow(clippy::collapsible_if)]
                     if let Some((bin_name, flag)) = value.split_once('=') {
                         if is_valid_bin_name(bin_name) {
                             let file = match self.link_bin.entry(bin_name.to_owned()) {
@@ -149,6 +151,8 @@ impl DirectiveFiles {
                     error_msg = Some(value.to_string());
                 }
                 "metadata" => {
+                    // Keep nested `if`s for Nix `buildRustCrate` compatibility (no Rust 2024 let-chains).
+                    #[allow(clippy::collapsible_if)]
                     if let Some(metadata_file) = &mut self.metadata {
                         if let Some((key, value)) = value.split_once('=') {
                             push_metadata(metadata_file, &self.links_key, key, value)?;
