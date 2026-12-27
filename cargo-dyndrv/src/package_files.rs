@@ -98,6 +98,15 @@ impl PackageFiles {
                 if !self.keeps(path, is_dir) {
                     return false;
                 }
+                // Nix build symlinks at the package root.
+                if entry.depth() == 1
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name == "result" || name.starts_with("result-"))
+                {
+                    return false;
+                }
                 if !is_dir {
                     return true;
                 }
@@ -193,6 +202,8 @@ mod tests {
         write(root, "tests/data/huge.json", "{}")?;
         write(root, ".hidden", "")?;
         write(root, "target/debug/junk", "")?;
+        write(root, "result", "nix-build-output")?;
+        write(root, "result-bin/bin/a", "nix-build-output")?;
         write(root, "nested/Cargo.toml", "[package]\nname = \"b\"\n")?;
         write(root, "nested/src/lib.rs", "")?;
         assert_eq!(listed(root)?, ["Cargo.toml", "src/lib.rs", "tests/it.rs"]);

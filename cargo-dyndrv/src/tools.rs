@@ -157,8 +157,19 @@ impl Tools {
     }
 
     pub fn base_environment(&self) -> BTreeMap<Bytes, Bytes> {
-        BTreeMap::from([("RUSTC".into(), self.rustc.real_path.clone_bytes())])
+        let rustc_bootstrap = std::env::var("RUSTC_BOOTSTRAP").ok();
+        base_environment_with(&self.rustc.real_path, rustc_bootstrap.as_deref())
     }
+}
+
+fn base_environment_with(rustc: &Path, rustc_bootstrap: Option<&str>) -> BTreeMap<Bytes, Bytes> {
+    let mut env = BTreeMap::from([("RUSTC".into(), rustc.clone_bytes())]);
+    // rustc inherits `RUSTC_BOOTSTRAP` from cargo's environment (e.g. `-Zbuild-std`
+    // or crates using unstable features on a stable toolchain).
+    if let Some(value) = rustc_bootstrap {
+        env.insert("RUSTC_BOOTSTRAP".into(), value.to_owned().into());
+    }
+    env
 }
 
 #[cfg(test)]
@@ -201,5 +212,23 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn base_environment_forwards_rustc_bootstrap_when_set() {
+        let rustc = Path::new("/nix/store/000-rustc/bin/rustc");
+
+        let without = base_environment_with(rustc, None);
+        assert_eq!(
+            without.get(b"RUSTC".as_slice()),
+            Some(&Bytes::from_static(b"/nix/store/000-rustc/bin/rustc"))
+        );
+        assert!(!without.contains_key(b"RUSTC_BOOTSTRAP".as_slice()));
+
+        let with = base_environment_with(rustc, Some("my_crate"));
+        assert_eq!(
+            with.get(b"RUSTC_BOOTSTRAP".as_slice()),
+            Some(&Bytes::from_static(b"my_crate"))
+        );
     }
 }

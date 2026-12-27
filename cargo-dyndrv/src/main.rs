@@ -40,6 +40,11 @@ mod util;
 
 const SCRIPT_IMMEDIATE_ARGS: &str = "args-immediate";
 const SCRIPT_TRANSITIVE_ARGS: &str = "args-transitive";
+const SCRIPT_LINK_ARG_BINS: &str = "args-link-bins";
+const SCRIPT_LINK_ARG_BIN_DIR: &str = "args-link-bin";
+const SCRIPT_LINK_ARG_TESTS: &str = "args-link-tests";
+const SCRIPT_LINK_ARG_EXAMPLES: &str = "args-link-examples";
+const SCRIPT_LINK_ARG_CDYLIB: &str = "args-link-cdylib";
 const SCRIPT_IMMEDIATE_ENV: &str = "env";
 const SCRIPT_METADATA_ENV: &str = "metadata";
 
@@ -383,6 +388,21 @@ fn envify(name: &str) -> String {
     name.to_uppercase().replace('-', "_")
 }
 
+/// Picks the crate type a downstream Rust crate links against when a library
+/// target declares multiple crate types (e.g. `["cdylib", "rlib"]`).
+fn link_crate_type(crate_types: &[String]) -> Option<&str> {
+    crate_types
+        .iter()
+        .map(String::as_str)
+        .find(|t| matches!(*t, "lib" | "rlib"))
+        .or_else(|| {
+            crate_types
+                .iter()
+                .map(String::as_str)
+                .find(|t| matches!(*t, "dylib" | "proc-macro"))
+        })
+}
+
 fn extern_declaration(
     needs_rlib: bool,
     extern_crate_name: &str,
@@ -390,13 +410,16 @@ fn extern_declaration(
     dep_base_name: &str,
     dep: &Unit,
 ) -> eyre::Result<String> {
-    let dep_crate_type = &dep.target.crate_types[0];
-    let extension = if dep_crate_type == "lib" || dep_crate_type == "rlib" {
-        if needs_rlib { ".rlib" } else { ".rmeta" }
-    } else if dep_crate_type == "dylib" || dep_crate_type == "proc-macro" {
-        ".so"
-    } else {
-        ""
+    let extension = match link_crate_type(&dep.target.crate_types) {
+        Some("lib" | "rlib") => {
+            if needs_rlib {
+                ".rlib"
+            } else {
+                ".rmeta"
+            }
+        }
+        Some("dylib" | "proc-macro") => ".so",
+        _ => "",
     };
     Ok(format!(
         "{}={}/{}{}",
@@ -405,6 +428,31 @@ fn extern_declaration(
         dep_base_name,
         extension,
     ))
+}
+
+/// Returns the target-scoped build-script link-arg response files that apply
+/// to `unit` (all immediate to the unit's own package).
+fn scoped_link_arg_files(unit: &Unit, crate_types: &[&str], flags_dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if unit.mode == CompileMode::Test || unit.target.kind.iter().any(|k| k == "test") {
+        files.push(flags_dir.join(SCRIPT_LINK_ARG_TESTS));
+    } else {
+        if unit.target.kind.iter().any(|k| k == "bin") {
+            files.push(flags_dir.join(SCRIPT_LINK_ARG_BINS));
+            files.push(
+                flags_dir
+                    .join(SCRIPT_LINK_ARG_BIN_DIR)
+                    .join(&unit.target.name),
+            );
+        }
+        if unit.target.kind.iter().any(|k| k == "example") {
+            files.push(flags_dir.join(SCRIPT_LINK_ARG_EXAMPLES));
+        }
+        if crate_types.contains(&"cdylib") {
+            files.push(flags_dir.join(SCRIPT_LINK_ARG_CDYLIB));
+        }
+    }
+    files
 }
 
 /// The profile flags of cargo's `build_base_args` (`src/compiler/mod.rs`)
@@ -536,6 +584,7 @@ fn into_clippy_drv(
     clippy_args: &[String],
     conf_dir: Option<&StorePath>,
     store_dir: &StoreDir,
+    user_rustc_bootstrap: Option<&bytes::Bytes>,
 ) -> eyre::Result<Derivation> {
     let clippy_driver = tools
         .clippy_driver
@@ -560,7 +609,16 @@ fn into_clippy_drv(
     }
     args.extend(clippy_args.iter().cloned().map(bytes::Bytes::from));
     drv.args = args;
-    drv.env.remove(b"RUSTC_BOOTSTRAP".as_slice());
+    // Strip our internal `RUSTC_BOOTSTRAP=1` (injected for pipelined `-Z no-codegen`),
+    // but preserve any `RUSTC_BOOTSTRAP` explicitly set in the user's environment.
+    match user_rustc_bootstrap {
+        Some(value) => {
+            drv.env.insert("RUSTC_BOOTSTRAP".into(), value.clone());
+        }
+        None => {
+            drv.env.remove(b"RUSTC_BOOTSTRAP".as_slice());
+        }
+    }
 
     if let Some(conf_dir) = conf_dir {
         drv.inputs
@@ -893,6 +951,15 @@ async fn main() -> eyre::Result<()> {
             args.push(src_path.to_absolute_path(&store_dir).into_bytes());
             // links_key
             args.push(unit_meta.links.clone().unwrap_or_default().into());
+            // bin_targets: pre-create empty per-bin link-arg files for all bin
+            // targets in this package so `@args-link-bin/<name>` always exists.
+            let bin_targets: BTreeSet<&str> = unit_meta
+                .targets
+                .iter()
+                .filter(|t| t.is_bin())
+                .map(|t| t.name.as_str())
+                .collect();
+            args.push(bin_targets.into_iter().collect::<Vec<_>>().join(",").into());
             // flags_dir
             args.push(Placeholder::standard_output(&OUTPUT_FLAGS).into_bytes());
             // out_dir
@@ -992,21 +1059,23 @@ async fn main() -> eyre::Result<()> {
             )
         } else {
             let crate_types = unit.crate_types();
-            let [crate_type] = crate_types.as_slice() else {
+            if crate_types.is_empty() {
                 eyre::bail!(
                     "unit {} has unexpected crate types, {:?}",
                     unit.pkg_id,
                     unit.target.crate_types
                 );
-            };
-            let crate_type = *crate_type;
+            }
             let local = is_local(unit_meta);
-            let is_pipelined_lib =
-                unit.mode == CompileMode::Build && matches!(crate_type, "lib" | "rlib");
-            // Linking needs the dependencies' full rlibs; libraries pipeline
+            let has_rlib = crate_types.iter().any(|t| matches!(*t, "lib" | "rlib"));
+            let is_pipelined_lib = unit.mode == CompileMode::Build
+                && crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"));
+            // Linking needs the dependencies' full rlibs; pure libraries pipeline
             // against upstream metadata-only derivations.
             let needs_rlib = unit.is_executable()
-                || matches!(crate_type, "proc-macro" | "dylib" | "cdylib" | "staticlib");
+                || crate_types
+                    .iter()
+                    .any(|t| matches!(*t, "proc-macro" | "dylib" | "cdylib" | "staticlib"));
 
             // nix derivation args start at argv[1], but we put rustc in here anyway.
             // It's easier to add the wrapper if needed
@@ -1021,9 +1090,12 @@ async fn main() -> eyre::Result<()> {
             let crate_name = unit.target.crate_name();
             add_long(&mut args, "crate-name", &crate_name);
             add_long(&mut args, "edition", &unit.target.edition);
-            // A test's crate type is decided by --test.
+            // A test's crate type is decided by --test. Otherwise pass every
+            // crate type the target declares, in one compile as cargo does.
             if unit.mode != CompileMode::Test {
-                add_long(&mut args, "crate-type", &crate_type);
+                for crate_type in &crate_types {
+                    add_long(&mut args, "crate-type", crate_type);
+                }
             }
 
             // What cargo's `fill_rustc_tool_env` and `prepare_rustc` add.
@@ -1052,7 +1124,7 @@ async fn main() -> eyre::Result<()> {
             add_long(&mut args, "out-dir", &out_dir.display());
             if unit.mode == CompileMode::Check {
                 add_long(&mut args, "emit", &"metadata");
-            } else if is_pipelined_lib {
+            } else if unit.mode == CompileMode::Build && has_rlib {
                 add_long(&mut args, "emit", &"metadata,link");
             } else if named_executable {
                 let executable = out_dir.join(&unit.target.name);
@@ -1097,7 +1169,9 @@ async fn main() -> eyre::Result<()> {
             // so metadata is required to prevent linking conflicts.
             add_codegen(&mut args, "metadata", &metadata_hash);
             let base_name = if unit.mode != CompileMode::Test
-                && (crate_type == "lib" || crate_type == "rlib" || crate_type == "proc-macro")
+                && crate_types
+                    .iter()
+                    .any(|t| matches!(*t, "lib" | "rlib" | "dylib" | "proc-macro"))
             {
                 // cargo uses rustc outputs to learn rmeta locations.
                 // we don't have that luxury, but the default path is documented.
@@ -1184,6 +1258,9 @@ async fn main() -> eyre::Result<()> {
                     args.push_back(
                         format!("@{}", flags.join(SCRIPT_IMMEDIATE_ARGS).display()).into(),
                     );
+                    for scoped_arg_file in scoped_link_arg_files(unit, &crate_types, &flags) {
+                        args.push_back(format!("@{}", scoped_arg_file.display()).into());
+                    }
                 }
             }
 
@@ -1204,8 +1281,10 @@ async fn main() -> eyre::Result<()> {
                 inputs.insert(SingleDerivedPath::Opaque(cc.store_path.clone()));
                 add_codegen(&mut args, "linker", &cc.real_path.display());
 
-                let links_native =
-                    unit.is_executable() || matches!(crate_type, "proc-macro" | "dylib" | "cdylib");
+                let links_native = unit.is_executable()
+                    || crate_types
+                        .iter()
+                        .any(|t| matches!(*t, "proc-macro" | "dylib" | "cdylib"));
                 let can_use_linker = unit.platform.is_some()
                     || tools.host_cc.store_path == tools.target_cc.store_path;
                 if links_native
@@ -1217,7 +1296,7 @@ async fn main() -> eyre::Result<()> {
                 }
             }
             // internal to rustc, but required
-            if crate_type == "proc-macro" {
+            if crate_types.contains(&"proc-macro") {
                 args.push_back("--extern".into());
                 args.push_back("proc_macro".into());
             }
@@ -1396,7 +1475,14 @@ async fn main() -> eyre::Result<()> {
                     }
                     None => None,
                 };
-                let drv = into_clippy_drv(drv, &tools, clippy_args, conf_dir, &store_dir)?;
+                let drv = into_clippy_drv(
+                    drv,
+                    &tools,
+                    clippy_args,
+                    conf_dir,
+                    &store_dir,
+                    base_env.get(b"RUSTC_BOOTSTRAP".as_slice()),
+                )?;
                 let name = format!("{drv_name}-{}-clippy", unit.target.name);
                 lints.push(store::add_drv_to_store(&mut store, &store_dir, drv, &name).await?);
             }
@@ -1524,5 +1610,123 @@ mod tests {
                 "-Clink-args=-Wl,--as-needed",
             ]
         );
+    }
+
+    fn make_unit(kind: &[&str], crate_types: &[&str], name: &str, mode: CompileMode) -> Unit {
+        Unit {
+            pkg_id: "path+file:///repo#pkg@0.1.0".to_owned(),
+            target: unit_graph::Target {
+                kind: strings(kind),
+                crate_types: strings(crate_types),
+                name: name.to_owned(),
+                src_path: PathBuf::from("/repo/src/lib.rs"),
+                edition: "2024".to_owned(),
+            },
+            profile: unit_graph::Profile {
+                name: "dev".to_owned(),
+                opt_level: "0".to_owned(),
+                lto: "false".to_owned(),
+                codegen_backend: None,
+                codegen_units: None,
+                debuginfo: unit_graph::DebugInfo::Level(0),
+                split_debuginfo: None,
+                debug_assertions: true,
+                overflow_checks: true,
+                rpath: false,
+                incremental: false,
+                panic: "unwind".to_owned(),
+                strip: unit_graph::Strip::Resolved(unit_graph::StripInner::None),
+                rustflags: Vec::new(),
+                trim_paths: unit_graph::TrimPaths::default(),
+            },
+            platform: None,
+            mode,
+            features: Vec::new(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extern_declaration_handles_multi_crate_type_libraries() -> eyre::Result<()> {
+        let out = Path::new("/nix/store/aaa-foo");
+
+        let cdylib_rlib = make_unit(
+            &["cdylib", "rlib"],
+            &["cdylib", "rlib"],
+            "foo",
+            CompileMode::Build,
+        );
+        assert_eq!(
+            extern_declaration(true, "foo", out, "libfoo", &cdylib_rlib)?,
+            "foo=/nix/store/aaa-foo/libfoo.rlib"
+        );
+        assert_eq!(
+            extern_declaration(false, "foo", out, "libfoo", &cdylib_rlib)?,
+            "foo=/nix/store/aaa-foo/libfoo.rmeta"
+        );
+
+        let staticlib_rlib = make_unit(
+            &["staticlib", "rlib"],
+            &["staticlib", "rlib"],
+            "bar",
+            CompileMode::Build,
+        );
+        assert_eq!(
+            extern_declaration(true, "bar", out, "libbar", &staticlib_rlib)?,
+            "bar=/nix/store/aaa-foo/libbar.rlib"
+        );
+
+        let proc_macro = make_unit(&["proc-macro"], &["proc-macro"], "pm", CompileMode::Build);
+        assert_eq!(
+            extern_declaration(true, "pm", out, "libpm", &proc_macro)?,
+            "pm=/nix/store/aaa-foo/libpm.so"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_link_arg_files_match_target_kind_and_mode() {
+        let flags = Path::new("/flags");
+
+        let bin = make_unit(&["bin"], &["bin"], "my-app", CompileMode::Build);
+        assert_eq!(
+            scoped_link_arg_files(&bin, &bin.crate_types(), flags),
+            [
+                PathBuf::from("/flags/args-link-bins"),
+                PathBuf::from("/flags/args-link-bin/my-app"),
+            ]
+        );
+
+        let unit_test = make_unit(&["bin"], &["bin"], "my-app", CompileMode::Test);
+        assert_eq!(
+            scoped_link_arg_files(&unit_test, &unit_test.crate_types(), flags),
+            [PathBuf::from("/flags/args-link-tests")]
+        );
+
+        let integ_test = make_unit(&["test"], &["bin"], "it", CompileMode::Test);
+        assert_eq!(
+            scoped_link_arg_files(&integ_test, &integ_test.crate_types(), flags),
+            [PathBuf::from("/flags/args-link-tests")]
+        );
+
+        let example = make_unit(&["example"], &["bin"], "demo", CompileMode::Build);
+        assert_eq!(
+            scoped_link_arg_files(&example, &example.crate_types(), flags),
+            [PathBuf::from("/flags/args-link-examples")]
+        );
+
+        let cdylib_rlib = make_unit(
+            &["cdylib", "rlib"],
+            &["cdylib", "rlib"],
+            "capi",
+            CompileMode::Build,
+        );
+        assert_eq!(
+            scoped_link_arg_files(&cdylib_rlib, &cdylib_rlib.crate_types(), flags),
+            [PathBuf::from("/flags/args-link-cdylib")]
+        );
+
+        let rlib = make_unit(&["rlib"], &["rlib"], "pure", CompileMode::Build);
+        assert!(scoped_link_arg_files(&rlib, &rlib.crate_types(), flags).is_empty());
     }
 }

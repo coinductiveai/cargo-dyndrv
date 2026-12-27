@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, LazyLock, OnceLock},
 };
 
+use cargo_metadata::camino::{Utf8Path, Utf8PathBuf};
 use color_eyre::eyre::{self, Context};
 use harmonia_store_content_address::ContentAddressMethodAlgorithm;
 use harmonia_store_derivation::{
@@ -112,13 +113,56 @@ pub async fn add_package_source<T: DaemonStore>(
     Ok(store_path)
 }
 
+/// Returns whether an entry should be excluded when archiving crate sources.
+///
+/// VCS and tool state directories are skipped at any depth; build outputs
+/// (`target`, `result`, `result-*`) are skipped at the crate root so nested
+/// Rust modules like `src/target/` or `src/result/` are preserved.
+/// Documentation files like `README.md` are never stripped because crates
+/// commonly embed them with `include_str!("../README.md")`.
+fn is_junk_source_entry(name: &str, at_root: bool) -> bool {
+    if matches!(name, ".git" | ".direnv" | ".prevtest" | ".jj") {
+        return true;
+    }
+    at_root && (matches!(name, "target" | "result") || name.starts_with("result-"))
+}
+
+struct FilteredFileSystem {
+    root: Utf8PathBuf,
+}
+
+impl nix_nar::FileSystem for FilteredFileSystem {
+    type File = std::fs::File;
+
+    fn metadata(&self, path: &Utf8Path) -> std::io::Result<nix_nar::FileSystemMetadata> {
+        nix_nar::NativeFileSystem {}.metadata(path)
+    }
+
+    fn read_dir(&self, path: &Utf8Path) -> std::io::Result<Vec<String>> {
+        let at_root = path == self.root;
+        let entries = nix_nar::NativeFileSystem {}.read_dir(path)?;
+        Ok(entries
+            .into_iter()
+            .filter(|name| !is_junk_source_entry(name, at_root))
+            .collect())
+    }
+
+    fn open(&self, path: &Utf8Path) -> std::io::Result<Self::File> {
+        nix_nar::NativeFileSystem {}.open(path)
+    }
+}
+
 /// Encodes `dir` (resolving symlinks on `dir` itself) as a Nix NAR in a
-/// temporary file rewound to the start.
+/// temporary file rewound to the start, excluding VCS and build-junk entries.
 fn encode_dir_nar(dir: &Path) -> eyre::Result<std::fs::File> {
     let canonical = std::fs::canonicalize(dir)
         .wrap_err_with(|| format!("canonicalizing directory {}", dir.display()))?;
+    let root = Utf8PathBuf::from_path_buf(canonical.clone())
+        .map_err(|p| eyre::eyre!("directory path is not valid UTF-8: {}", p.display()))?;
     let mut nar = tempfile::tempfile()?;
-    std::io::copy(&mut nix_nar::Encoder::new(&canonical)?, &mut nar)?;
+    let mut encoder =
+        nix_nar::Encoder::new_with_filesystem(&canonical, FilteredFileSystem { root })?;
+    std::io::copy(&mut encoder, &mut nar)?;
     nar.seek(SeekFrom::Start(0))?;
     Ok(nar)
 }
@@ -229,6 +273,14 @@ pub async fn submit_wrapper<T: DaemonStore>(
     Ok(())
 }
 
+fn target_env_vars(rustc_bootstrap: Option<&str>) -> BTreeMap<bytes::Bytes, bytes::Bytes> {
+    // Cargo queries `rustc --print=cfg` with its own environment: `RUSTC_BOOTSTRAP`
+    // enables unstable cfgs (e.g. `target_has_reliable_f16`) that build scripts read.
+    rustc_bootstrap
+        .map(|value| BTreeMap::from([("RUSTC_BOOTSTRAP".into(), value.to_owned().into())]))
+        .unwrap_or_default()
+}
+
 pub async fn target_env_drv<T: DaemonStore>(
     store: &mut T,
     store_dir: &StoreDir,
@@ -246,6 +298,7 @@ pub async fn target_env_drv<T: DaemonStore>(
         "cargo-cfg-{}",
         target.as_deref().unwrap_or("host")
     ))?;
+    let rustc_bootstrap = std::env::var("RUSTC_BOOTSTRAP").ok();
     let drv = Derivation {
         name: name.clone(),
         outputs: BTreeMap::from([(
@@ -265,11 +318,13 @@ pub async fn target_env_drv<T: DaemonStore>(
                 .render()
                 .clone_bytes(),
         ]),
-        env: BTreeMap::new(),
+        env: target_env_vars(rustc_bootstrap.as_deref()),
         structured_attrs: None,
     };
 
-    add_drv_to_store(store, store_dir, drv, &name).await
+    let path = add_drv_to_store(store, store_dir, drv, &name).await?;
+    cache.insert(target.clone(), path.clone());
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -310,5 +365,73 @@ mod tests {
                 .any(|w| w == b"Cargo.toml")
         );
         Ok(())
+    }
+
+    #[test]
+    fn encode_dir_nar_filters_junk_and_preserves_crate_files() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        let write = |rel: &str, contents: &str| -> eyre::Result<()> {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, contents)?;
+            Ok(())
+        };
+
+        // Files that must be preserved (including README.md and nested src/target, src/result).
+        write("Cargo.toml", "[package]\nname = \"a\"\n")?;
+        write("README.md", "# crate docs\n")?;
+        write("src/lib.rs", "pub mod target; pub mod result;\n")?;
+        write("src/target/mod.rs", "")?;
+        write("src/result/mod.rs", "")?;
+
+        // VCS and build-junk directories/files that must be excluded.
+        write(".git/HEAD", "ref: refs/heads/main\n")?;
+        write("target/debug/liba.rlib", "junk")?;
+        write(".direnv/flake-profile", "junk")?;
+        write(".prevtest/run.log", "junk")?;
+        write(".jj/repo/store", "junk")?;
+        write("result", "nix-symlink-or-file")?;
+        write("result-bin/bin/a", "junk")?;
+        write("src/.git/config", "nested-vcs")?;
+
+        let nar = encode_dir_nar(root)?;
+        let decoder = nix_nar::Decoder::new(nar)?;
+        let mut paths: Vec<String> = Vec::new();
+        for entry in decoder.entries()? {
+            let entry = entry?;
+            if let Some(path) = entry.path {
+                paths.push(path.into_string());
+            }
+        }
+        paths.sort();
+
+        assert_eq!(
+            paths,
+            [
+                "Cargo.toml",
+                "README.md",
+                "src",
+                "src/lib.rs",
+                "src/result",
+                "src/result/mod.rs",
+                "src/target",
+                "src/target/mod.rs",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn target_env_vars_forwards_rustc_bootstrap() {
+        assert!(target_env_vars(None).is_empty());
+        let env = target_env_vars(Some("1"));
+        assert_eq!(
+            env.get(b"RUSTC_BOOTSTRAP".as_slice()),
+            Some(&bytes::Bytes::from_static(b"1"))
+        );
     }
 }
