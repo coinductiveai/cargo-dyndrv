@@ -598,6 +598,8 @@ fn into_clippy_drv(
     };
     swap(&mut drv.builder);
     drv.args.iter_mut().for_each(swap);
+    drv.inputs
+        .insert(SingleDerivedPath::Opaque(clippy_driver.store_path.clone()));
 
     let mut args = Vec::with_capacity(drv.args.len() + clippy_args.len());
     for arg in std::mem::take(&mut drv.args) {
@@ -676,6 +678,7 @@ fn test_run_drv(
     unit: &Unit,
     compiled: &UnitCache,
     env: BTreeMap<bytes::Bytes, bytes::Bytes>,
+    extern_config: Option<&ExternConfig>,
     test_args: &[String],
 ) -> eyre::Result<Derivation> {
     let mut exe = Placeholder::ca_output(&compiled.drv_path, &OUTPUT_OUT).render();
@@ -688,6 +691,21 @@ fn test_run_drv(
             .into_bytes(),
     ];
     args.extend(test_args.iter().cloned().map(bytes::Bytes::from));
+    let mut inputs = BTreeSet::from([
+        SingleDerivedPath::Opaque(tools.test_run.store_path.clone()),
+        SingleDerivedPath::Opaque(compiled.src_path.clone()),
+        SingleDerivedPath::Built {
+            drv_path: Arc::new(SingleDerivedPath::Opaque(compiled.drv_path.clone())),
+            output: OUTPUT_OUT.clone(),
+        },
+    ]);
+    if let Some(extern_config) = extern_config {
+        for extra_input in &extern_config.inputs {
+            let store_path = StorePath::from_store_dir_str(store_dir, extra_input)
+                .wrap_err("Invalid store path in extra")?;
+            inputs.insert(SingleDerivedPath::Opaque(store_path));
+        }
+    }
     Ok(Derivation {
         name: StorePathName::from_str(&format!("{}-test-run", unit.target.name))
             .wrap_err("invalid derivation name")?,
@@ -695,14 +713,7 @@ fn test_run_drv(
             OUTPUT_OUT.clone(),
             DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
         )]),
-        inputs: BTreeSet::from([
-            SingleDerivedPath::Opaque(tools.test_run.store_path.clone()),
-            SingleDerivedPath::Opaque(compiled.src_path.clone()),
-            SingleDerivedPath::Built {
-                drv_path: Arc::new(SingleDerivedPath::Opaque(compiled.drv_path.clone())),
-                output: OUTPUT_OUT.clone(),
-            },
-        ]),
+        inputs,
         platform: PLATFORM.clone(),
         builder: tools.test_run.real_path.clone_bytes(),
         args,
@@ -1432,7 +1443,15 @@ async fn main() -> eyre::Result<()> {
                 env.retain(|key, _| {
                     key.as_ref() != b"OUT_DIR" && !key.starts_with(b"CARGO_BIN_EXE_")
                 });
-                let drv = test_run_drv(&tools, &store_dir, unit, compiled, env, test_args)?;
+                let drv = test_run_drv(
+                    &tools,
+                    &store_dir,
+                    unit,
+                    compiled,
+                    env,
+                    all_extern_config.get(&unit.pkg_id),
+                    test_args,
+                )?;
                 let name = format!("{}-test-run", unit.target.name);
                 runs.push(store::add_drv_to_store(&mut store, &store_dir, drv, &name).await?);
             }
@@ -1728,5 +1747,82 @@ mod tests {
 
         let rlib = make_unit(&["rlib"], &["rlib"], "pure", CompileMode::Build);
         assert!(scoped_link_arg_files(&rlib, &rlib.crate_types(), flags).is_empty());
+    }
+
+    #[test]
+    fn into_clippy_drv_adds_clippy_input_and_strips_bootstrap() -> eyre::Result<()> {
+        let store_dir = StoreDir::default();
+        let make_tool = |sp: &str, rel: &str| -> eyre::Result<tools::Tool> {
+            let store_path = StorePath::from_str(sp)?;
+            let real_path = store_path.to_absolute_path(&store_dir).join(rel);
+            Ok(tools::Tool {
+                store_path,
+                real_path,
+            })
+        };
+        let rustc = make_tool("00000000000000000000000000000001-rustc-1.97.1", "bin/rustc")?;
+        let clippy = make_tool(
+            "00000000000000000000000000000002-clippy-1.97.1",
+            "bin/clippy-driver",
+        )?;
+        let dummy = make_tool("00000000000000000000000000000003-dummy", "bin/dummy")?;
+        let tools = Tools {
+            rustc: rustc.clone(),
+            clippy_driver: Some(clippy.clone()),
+            rustdoc: None,
+            cargo: dummy.clone(),
+            target_cc: dummy.clone(),
+            host_cc: dummy.clone(),
+            target_cxx: dummy.clone(),
+            host_cxx: dummy.clone(),
+            linker: None,
+            env_wrap: dummy.clone(),
+            build_wrap: dummy.clone(),
+            target_env: dummy.clone(),
+            test_run: dummy.clone(),
+            collect: dummy.clone(),
+            ln: dummy,
+        };
+        let drv = Derivation {
+            name: StorePathName::from_str("demo-0.1.0")?,
+            outputs: BTreeMap::from([(
+                OUTPUT_OUT.clone(),
+                DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+            )]),
+            inputs: BTreeSet::from([SingleDerivedPath::Opaque(rustc.store_path.clone())]),
+            platform: PLATFORM.clone(),
+            builder: rustc.real_path.clone_bytes(),
+            args: vec!["--emit=metadata,link".into(), "--crate-name=demo".into()],
+            env: BTreeMap::from([("RUSTC_BOOTSTRAP".into(), "1".into())]),
+            structured_attrs: None,
+        };
+
+        let clippy_drv = into_clippy_drv(
+            drv,
+            &tools,
+            &strings(&["-D", "warnings"]),
+            None,
+            &store_dir,
+            None,
+        )?;
+
+        assert_eq!(clippy_drv.builder, clippy.real_path.clone_bytes());
+        assert!(
+            clippy_drv
+                .inputs
+                .contains(&SingleDerivedPath::Opaque(clippy.store_path))
+        );
+        assert!(!clippy_drv.env.contains_key(b"RUSTC_BOOTSTRAP".as_slice()));
+        assert_eq!(
+            clippy_drv.args,
+            vec![
+                bytes::Bytes::from("--emit=metadata"),
+                bytes::Bytes::from("--crate-name=demo"),
+                bytes::Bytes::from("-D"),
+                bytes::Bytes::from("warnings"),
+            ]
+        );
+        assert_eq!(clippy_drv.name.as_ref(), "demo-0.1.0-clippy");
+        Ok(())
     }
 }

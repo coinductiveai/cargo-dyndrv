@@ -128,6 +128,12 @@
 
           writeExtern = final.callPackage ./nix/write-extern.nix { };
           buildDynamicCrate = final.callPackage ./nix/build-crate.nix { };
+          buildDynamicClippy = final.callPackage ./nix/build-crate.nix {
+            defaultCargoCommand = "clippy";
+          };
+          buildDynamicTest = final.callPackage ./nix/build-crate.nix {
+            defaultCargoCommand = "test";
+          };
         };
 
       packages = forAllSystems (pkgs: {
@@ -136,6 +142,8 @@
           cargo-dyndrv-dyn
           writeExtern
           buildDynamicCrate
+          buildDynamicClippy
+          buildDynamicTest
           ;
 
         cargo-dyndrv-dyn-cross = pkgs.pkgsCross.aarch64-multiplatform.cargo-dyndrv-dyn;

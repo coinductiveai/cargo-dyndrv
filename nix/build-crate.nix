@@ -6,21 +6,33 @@
   rustPlatform,
   writeExtern,
   cargo-dyndrv,
+  clippy ? null,
+  defaultCargoCommand ? "build",
 }:
 {
   extern ? { },
   pname ? "",
   version ? "",
-  name ? "${pname}-${version}",
+  name ?
+    if defaultCargoCommand == "build" then
+      "${pname}-${version}"
+    else
+      "${pname}-${version}-${defaultCargoCommand}",
   # What cargo-dyndrv makes of the workspace:
   # - "build": the selected packages. Each output names a root target.
   # - "test": builds and runs every test `cargo test` would; one output, "test".
   # - "clippy": lints every target `cargo clippy --all-targets` would; one
   #   output, "clippy".
-  cargoCommand ? "build",
+  cargoCommand ? defaultCargoCommand,
   # After `--`: test binary arguments for "test", clippy-driver arguments
   # such as [ "-D" "warnings" ] for "clippy".
   cargoCommandArgs ? [ ],
+  # Extra flags for "clippy" (cargo flags before `--`, and optionally `"--"`
+  # followed by clippy-driver arguments such as `[ "--workspace" "--" "-D" "warnings" ]`).
+  cargoClippyFlags ? [ ],
+  # Extra flags for "test" (cargo flags before `--`, and optionally `"--"`
+  # followed by test binary arguments such as `[ "--workspace" "--" "--nocapture" ]`).
+  cargoTestFlags ? [ ],
   # Optional fast linker package (e.g. `pkgs.wild` or `pkgs.mold`) or path to
   # linker binary used for binary/dylib/proc-macro links.
   linker ? null,
@@ -37,6 +49,34 @@ let
   '';
 
   buildType = args.buildType or "release";
+
+  # Split a flag list at the first `"--"` into cargo flags and post-`--` args.
+  splitAtDoubleDash =
+    flags:
+    let
+      idx = lib.lists.findFirstIndex (f: f == "--") null flags;
+    in
+    if idx == null then
+      {
+        cargo = flags;
+        post = [ ];
+      }
+    else
+      {
+        cargo = lib.sublist 0 idx flags;
+        post = lib.sublist (idx + 1) (builtins.length flags - idx - 1) flags;
+      };
+
+  extraCommandFlags = splitAtDoubleDash (
+    if cargoCommand == "clippy" then
+      cargoClippyFlags
+    else if cargoCommand == "test" then
+      cargoTestFlags
+    else
+      [ ]
+  );
+
+  effectiveCommandArgs = extraCommandFlags.post ++ cargoCommandArgs;
 
   # The flags of nixpkgs' cargoBuildHook, so that every command plans the same
   # graph and shares derivations with the others.
@@ -55,13 +95,16 @@ let
   ++ lib.optional (
     args.buildFeatures or [ ] != [ ]
   ) "--features=${lib.concatStringsSep "," args.buildFeatures}"
-  ++ (args.cargoBuildFlags or [ ]);
+  ++ (args.cargoBuildFlags or [ ])
+  ++ extraCommandFlags.cargo;
 
   baseDerivation = rustPlatform.buildRustPackage (
     (lib.removeAttrs args [
       "extern"
       "cargoCommand"
       "cargoCommandArgs"
+      "cargoClippyFlags"
+      "cargoTestFlags"
       "linker"
       "allowSubstitutes"
     ])
@@ -94,8 +137,15 @@ let
 
       buildPhase = ''
         runHook preBuild
+        ${lib.optionalString (cargoCommand == "clippy" && clippy != null) ''
+          if [ -z "''${CLIPPY_DRIVER:-}" ] && [ ! -x "$(dirname "$(command -v rustc)")/clippy-driver" ]; then
+            export CLIPPY_DRIVER="${lib.getExe' clippy "clippy-driver"}"
+          fi
+        ''}
         cargo ${cargoCommand} ${lib.concatStringsSep " " cargoFlags} ${
-          lib.optionalString (cargoCommandArgs != [ ]) "-- ${lib.escapeShellArgs cargoCommandArgs}"
+          lib.optionalString (
+            effectiveCommandArgs != [ ]
+          ) "-- ${lib.escapeShellArgs effectiveCommandArgs}"
         }
         runHook postBuild
       '';

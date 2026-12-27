@@ -134,7 +134,10 @@ impl Tools {
                 real_path: path,
             })
         };
-        let clippy_driver = sibling("clippy-driver");
+        let clippy_driver = match std::env::var_os("CLIPPY_DRIVER") {
+            Some(val) if !val.is_empty() => Some(Tool::find(store_dir, "clippy-driver", None)?),
+            _ => sibling("clippy-driver"),
+        };
         let rustdoc = sibling("rustdoc");
 
         Ok(Self {
